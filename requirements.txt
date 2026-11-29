@@ -1,0 +1,16 @@
+# Phase 1 (ingestion / seeding / verification)
+numpy==2.1.3
+shapely==2.0.6
+pyproj==3.7.0
+geopandas==1.0.1
+pyogrio==0.10.0
+pandas==2.2.3
+psycopg[binary]==3.2.3
+tzdata==2024.2
+# Phase 2 (API + tests)
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+sqlalchemy==2.0.36
+redis==5.2.1
+pytest==8.3.4
+httpx==0.28.1
