@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
@@ -97,9 +97,9 @@ def aoristic(offence: str | None = None, start: datetime = EPOCH, end: datetime 
 # ------------------------------------------------------------ map layers ----
 @app.get("/layers/{name}")
 def layers(name: Literal["towers", "sites", "roads", "gantries", "occurrences", "places"], bbox: str | None = None,
-           limit: int = Query(5000, le=50000)):
+           limit: int = Query(5000, le=50000), display_radius_m: float | None = Query(None, gt=0, le=20000)):
     with engine().connect() as c:
-        return spatial.layer(c, name, _bbox(bbox), limit)
+        return Response(content=spatial.layer(c, name, _bbox(bbox), limit, display_radius_m), media_type="application/json")
 
 
 @app.get("/tracks/{ident}")

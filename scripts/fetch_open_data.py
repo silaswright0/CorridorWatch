@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""
+Download the real open datasets used by ingest_open_data.py into data/open_data/<source>/.
+
+  ised/  Terrestrial Spectrum Licence Site Data Extract (ISED SMS), official monthly zip
+  orn/   Ontario Road Network (ORN) Composite segments for Hwy 401 / 403 / 6 (ArcGIS query -> GeoJSON)
+  tps/   Toronto Police Service Major Crime Indicators: Auto Theft + Break and Enter (ArcGIS query -> CSV)
+
+Each file gets a .sha256 sidecar and an entry in data/open_data/SOURCES.json (URL, retrieved_at, bytes, sha256).
+Licences: Open Government Licence - Canada (ISED), Open Government Licence - Ontario (ORN), TPS Open Data Licence.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1] / "data" / "open_data"
+UA = {"User-Agent": "CorridorWatch-open-data-fetch/1.0"}
+
+ISED_URL = "https://www.ic.gc.ca/engineering/SMS_TAFL_Files/Site_Data_Extract_FX.zip"
+ORN_URL = ("https://services1.arcgis.com/TJH5KDher0W13Kgo/arcgis/rest/services/"
+           "Ontario_Road_Network_Composite_Service_GeoHub_View_EN/FeatureServer/5/query")
+TPS_URL = "https://services.arcgis.com/S9th0jAJ7bqgIRjw/ArcGIS/rest/services/Major_Crime_Indicators_Open_Data/FeatureServer/0/query"
+CORRIDOR_BBOX = "-83.25,41.95,-78.95,44.05"
+
+
+def _get(url: str, params: dict | None = None, retries: int = 4) -> bytes:
+    full = url + ("?" + urllib.parse.urlencode(params) if params else "")
+    for i in range(retries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(full, headers=UA), timeout=120) as r:
+                return r.read()
+        except Exception as e:  # noqa: BLE001
+            if i == retries - 1:
+                raise
+            print(f"  retry {i + 1}: {e}")
+            time.sleep(2 * (i + 1))
+    raise RuntimeError("unreachable")
+
+
+def _record(sources: dict, key: str, path: Path, url: str, extra: dict | None = None):
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.with_suffix(path.suffix + ".sha256").write_text(f"{sha}  {path.name}\n", encoding="utf-8")
+    sources[key] = {"file": str(path.relative_to(ROOT)), "url": url, "bytes": path.stat().st_size, "sha256": sha,
+                    "retrieved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **(extra or {})}
+    print(f"  {path.relative_to(ROOT)}  {path.stat().st_size / 1e6:.1f} MB  sha256={sha[:16]}…")
+
+
+def _arcgis_pages(url: str, params: dict, page: int = 2000):
+    offset = 0
+    while True:
+        p = {**params, "resultOffset": offset, "resultRecordCount": page}
+        d = json.loads(_get(url, p))
+        if "error" in d:
+            raise RuntimeError(d["error"])
+        feats = d.get("features", [])
+        yield feats
+        if len(feats) < page and not d.get("exceededTransferLimit") and not d.get("properties", {}).get("exceededTransferLimit"):
+            return
+        offset += len(feats)
+
+
+def fetch_ised(sources: dict):
+    out = ROOT / "ised"
+    out.mkdir(parents=True, exist_ok=True)
+    z = out / "Site_Data_Extract_FX.zip"
+    print("ISED site data extract …")
+    z.write_bytes(_get(ISED_URL))
+    _record(sources, "ised_site_data", z, ISED_URL)
+    with zipfile.ZipFile(z) as zf:
+        for m in zf.infolist():
+            name = Path(m.filename).name                     # flatten: never trust archive paths
+            if not name or m.is_dir() or not name.lower().endswith((".csv", ".txt")):
+                continue
+            target = out / name
+            with zf.open(m) as src, target.open("wb") as dst:
+                while chunk := src.read(1 << 20):
+                    dst.write(chunk)
+            print(f"  extracted {name} ({target.stat().st_size / 1e6:.1f} MB)")
+
+
+def fetch_orn(sources: dict):
+    out = ROOT / "orn"
+    out.mkdir(parents=True, exist_ok=True)
+    where = "ROUTE_NUMBER IN ('401','403','6') AND ROAD_CLASS IN ('Freeway','Expressway / Highway','Arterial')"
+    params = {"where": where, "geometry": CORRIDOR_BBOX, "geometryType": "esriGeometryEnvelope", "inSR": 4326,
+              "spatialRel": "esriSpatialRelIntersects", "outFields": "*", "outSR": 4326, "f": "geojson",
+              "orderByFields": "OBJECTID"}
+    print("ORN composite segments (401/403/6) …")
+    feats = [f for page in _arcgis_pages(ORN_URL, params) for f in page]
+    path = out / "orn_segments_401_403_6.geojson"
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": feats}), encoding="utf-8")
+    _record(sources, "orn_segments", path, ORN_URL, {"where": where, "bbox": CORRIDOR_BBOX, "features": len(feats)})
+
+
+def fetch_tps(sources: dict, start: str, end: str):
+    out = ROOT / "tps"
+    out.mkdir(parents=True, exist_ok=True)
+    where = (f"CSI_CATEGORY IN ('Auto Theft','Break and Enter') AND OCC_DATE >= TIMESTAMP '{start} 00:00:00' "
+             f"AND OCC_DATE < TIMESTAMP '{end} 00:00:00'")
+    fields = ["EVENT_UNIQUE_ID", "OCC_DATE", "OCC_HOUR", "REPORT_DATE", "REPORT_HOUR", "DIVISION", "PREMISES_TYPE",
+              "OFFENCE", "CSI_CATEGORY", "NEIGHBOURHOOD_158", "LAT_WGS84", "LONG_WGS84"]
+    params = {"where": where, "outFields": ",".join(fields), "returnGeometry": "false", "f": "json", "orderByFields": "OBJECTID"}
+    print(f"TPS Auto Theft + B&E {start} -> {end} …")
+    rows = []
+    for page in _arcgis_pages(TPS_URL, params):
+        for f in page:
+            a = f["attributes"]
+            for k in ("OCC_DATE", "REPORT_DATE"):        # epoch ms (UTC midnight of the local date) -> ISO date
+                if a.get(k) is not None:
+                    a[k] = datetime.fromtimestamp(a[k] / 1000, tz=timezone.utc).date().isoformat()
+            rows.append(a)
+    path = out / f"tps_autotheft_bne_{start}_{end}.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields, lineterminator="\n")
+        w.writeheader()
+        w.writerows({k: r.get(k) for k in fields} for r in rows)
+    _record(sources, "tps_mci", path, TPS_URL, {"where": where, "records": len(rows)})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--only", choices=["ised", "orn", "tps"], action="append")
+    ap.add_argument("--tps-start", default="2025-10-01")
+    ap.add_argument("--tps-end", default="2026-10-01")
+    args = ap.parse_args()
+    ROOT.mkdir(parents=True, exist_ok=True)
+    src_file = ROOT / "SOURCES.json"
+    sources = json.loads(src_file.read_text(encoding="utf-8")) if src_file.exists() else {}
+    todo = args.only or ["orn", "tps", "ised"]
+    if "orn" in todo:
+        fetch_orn(sources)
+    if "tps" in todo:
+        fetch_tps(sources, args.tps_start, args.tps_end)
+    if "ised" in todo:
+        fetch_ised(sources)
+    src_file.write_text(json.dumps(sources, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

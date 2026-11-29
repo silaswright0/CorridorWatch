@@ -9,7 +9,11 @@ import { AlprPanel, AoristicPanel, CoTravelerPanel } from "./components/Panels";
 type Tab = "layers" | "cotravel" | "alpr" | "aoristic";
 type RGB = [number, number, number];
 const TRACK_COLORS: RGB[] = [[244, 63, 94], [34, 211, 238], [163, 230, 53], [245, 158, 11], [192, 132, 252], [251, 113, 133]];
-const CARRIER: Record<string, RGB> = { A: [56, 189, 248], B: [167, 139, 250], C: [52, 211, 153] };
+const CARRIER: Record<string, RGB> = {
+  BELL: [56, 189, 248], ROGERS: [248, 113, 113], TELUS: [167, 139, 250], VIDEOTRON: [250, 204, 21],
+  "FIXTURE-CARRIER-A": [56, 189, 248], "FIXTURE-CARRIER-B": [167, 139, 250], "FIXTURE-CARRIER-C": [52, 211, 153],
+};
+const carrierColor = (c: unknown): RGB => CARRIER[String(c)] ?? [148, 163, 184];
 const TZ = "America/Toronto";
 const fmtT = (ms: number) => new Date(ms).toLocaleString("en-CA", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -61,7 +65,7 @@ export default function App() {
   useEffect(() => {
     api.meta().then((m) => { setMeta(m); setBounds(m.bbox); setT(Date.parse(m.event_window_utc[0]) + 4 * 86400e3 + 26 * 3600e3); }).catch(onError);
     api.layer("roads").then(setRoads).catch(onError);
-    api.layer("towers").then(setTowers).catch(onError);
+    api.layer("towers", 50000, 700).then(setTowers).catch(onError);   // 700 m orientation wedges
     api.layer("gantries").then(setGantries).catch(onError);
     api.layer("occurrences").then(setOcc).catch(onError);
     api.plates().then((r) => setPlates([...new Set(r.results.map((x) => x.plate_number))].sort())).catch(onError);
@@ -148,8 +152,9 @@ export default function App() {
     if (show.sectors && towers) {
       L.push(new PolygonLayer({
         id: "sectors", data: towers.features, getPolygon: (f: FC["features"][number]) => (f.geometry.coordinates as Position[][]),
-        getFillColor: (f: FC["features"][number]) => [...(CARRIER[String(f.properties.carrier).slice(-1)] ?? [148, 163, 184]), 22] as [number, number, number, number],
-        getLineColor: [148, 163, 184, 70], lineWidthMinPixels: 0.5, stroked: true, pickable: true,
+        getFillColor: (f: FC["features"][number]) => [...carrierColor(f.properties.carrier), 38] as [number, number, number, number],
+        getLineColor: (f: FC["features"][number]) => [...carrierColor(f.properties.carrier), 150] as [number, number, number, number],
+        lineWidthMinPixels: 0.6, stroked: true, pickable: true,
       }));
     }
     if (show.tracks) {
@@ -205,7 +210,7 @@ export default function App() {
     if (!o || !info.layer) return null;
     const id = info.layer.id;
     const p = (o.properties ?? o.p ?? o) as Record<string, unknown>;
-    if (id === "sectors") return `<b>${p.tower_id}</b><br/>${p.carrier}<br/>az ${p.azimuth_deg}° · bw ${p.beamwidth_deg}° · ${p.max_radius_m} m<br/>${p.source}`;
+    if (id === "sectors") return `<b>${p.tower_id}</b><br/>${p.carrier} · ${p.technology} · ${p.frequency_mhz} MHz<br/>az ${p.azimuth_deg}° · bw ${p.beamwidth_deg}° · coverage ${p.max_radius_m} m<br/>${p.source}`;
     if (id === "gantries") return `<b>${p.gantry_id}</b><br/>${p.highway_exit} (${p.direction})`;
     if (id === "roads") return `${p.road_name}`;
     if (id.startsWith("rings-")) return `<b>${p.msisdn}</b><br/>${fmtT(Date.parse(String(p.ping_utc)))}<br/>${p.tower_id} · TA ${Math.round(Number(p.ta_inner_m))}–${Math.round(Number(p.ta_outer_m))} m · ${p.place_code}`;
@@ -251,7 +256,7 @@ export default function App() {
                   <div className="label mb-1">Map layers</div>
                   {toggle("basemap", "Basemap (OpenStreetMap raster)", "external tile server — set VITE_BASEMAP_TILES to self-host")}
                   {toggle("roads", "Highways 401 / 6 / 403")}
-                  {toggle("sectors", "Cell sectors (RF pie wedges)")}
+                  {toggle("sectors", "Cell sectors (700 m orientation wedges)", "hover a wedge for its true coverage radius")}
                   {toggle("gantries", "ALPR gantries")}
                   {toggle("heat", "Occurrence heatmap")}
                   {toggle("kde", "KDE hotspot cells (aoristic-weighted)")}
@@ -280,8 +285,15 @@ export default function App() {
                   </label>
                 </div>
                 <div className="text-[10px] text-slate-500 space-y-1">
-                  <div>Sector colour = carrier. Rings = LTE Timing Advance annulus (78 m steps, ±1 step).</div>
-                  <div>Tower and road geometry is the offline fixture until real ISED / ORN files are loaded.</div>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1">
+                    {["BELL", "ROGERS", "TELUS", "VIDEOTRON"].map((c) => (
+                      <span key={c} className="flex items-center gap-1">
+                        <span className="w-2.5 h-2.5 rounded-sm" style={{ background: `rgb(${carrierColor(c).join(",")})` }} />{c.toLowerCase()}
+                      </span>
+                    ))}
+                  </div>
+                  <div>Sector colour = carrier (Vidéotron operates Freedom Mobile's network). Rings = LTE Timing Advance annulus (78 m steps, ±1 step).</div>
+                  <div>Sources: {meta ? Object.entries(meta.tower_sources).map(([k, v]) => `${v.toLocaleString()} ${k} sectors`).join(", ") : "…"}. Movement, CDR and ALPR are synthetic.</div>
                 </div>
               </div>
             )}

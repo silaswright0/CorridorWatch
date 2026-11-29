@@ -120,26 +120,42 @@ class TowerIndex:
         self.half_bw = np.array([r[4] for r in rows]) / 2.0
         self.radius = np.array([r[5] for r in rows])
 
-    def serve(self, px: np.ndarray, py: np.ndarray, rng: np.random.Generator, chunk=4000):
-        """Return (tower_idx or -1, distance_m) per point."""
+    def serve(self, px: np.ndarray, py: np.ndarray, rng: np.random.Generator, cell: float = 4000.0):
+        """Return (tower_idx or -1, distance_m) per point: nearest sector whose wedge covers the
+        point (20 % second-nearest). A uniform grid index limits each point to nearby sectors, so
+        this scales to tens of thousands of real ISED sectors."""
         best = np.full(len(px), -1)
         dist = np.zeros(len(px))
-        for s in range(0, len(px), chunk):
-            dx = px[s:s + chunk, None] - self.x[None, :]
-            dy = py[s:s + chunk, None] - self.y[None, :]
+        k = int(np.ceil(self.radius.max() / cell))
+        tcx, tcy = np.floor(self.x / cell).astype(int), np.floor(self.y / cell).astype(int)
+        grid: dict[tuple[int, int], list[int]] = {}
+        for i, key in enumerate(zip(tcx.tolist(), tcy.tolist())):
+            grid.setdefault(key, []).append(i)
+        pcx, pcy = np.floor(px / cell).astype(int), np.floor(py / cell).astype(int)
+        keys, inv = np.unique(np.stack([pcx, pcy], 1), axis=0, return_inverse=True)
+        inv = inv.ravel()
+        draws = rng.random(len(px))
+        for gi, (cx, cy) in enumerate(keys):
+            cand = [t for dx_ in range(-k, k + 1) for dy_ in range(-k, k + 1) for t in grid.get((cx + dx_, cy + dy_), ())]
+            pts = np.nonzero(inv == gi)[0]
+            if not cand:
+                continue
+            c = np.array(cand)
+            dx = px[pts, None] - self.x[None, c]
+            dy = py[pts, None] - self.y[None, c]
             d = np.hypot(dx, dy)
             bearing = np.degrees(np.arctan2(dx, dy))
-            diff = np.abs((bearing - self.grid_az[None, :] + 180.0) % 360.0 - 180.0)
+            diff = np.abs((bearing - self.grid_az[None, c] + 180.0) % 360.0 - 180.0)
             # 0.995 radius margin keeps points inside the segmented arc of the polygon.
-            ok = (diff <= self.half_bw[None, :] - 0.25) & (d <= self.radius[None, :] * 0.995)
+            ok = (diff <= self.half_bw[None, c] - 0.25) & (d <= self.radius[None, c] * 0.995)
             dm = np.where(ok, d, np.inf)
-            order = np.argsort(dm, axis=1)[:, :2]
+            order = np.argsort(dm, axis=1)[:, :2] if dm.shape[1] > 1 else np.zeros((len(pts), 2), dtype=int)
+            rows = np.arange(len(pts))
             first, second = order[:, 0], order[:, 1]
-            rows = np.arange(len(dm))
-            pick = np.where((rng.random(len(dm)) < 0.2) & np.isfinite(dm[rows, second]), second, first)
+            pick = np.where((draws[pts] < 0.2) & np.isfinite(dm[rows, second]), second, first)
             valid = np.isfinite(dm[rows, pick])
-            best[s:s + chunk] = np.where(valid, pick, -1)
-            dist[s:s + chunk] = np.where(valid, dm[rows, pick], 0)
+            best[pts] = np.where(valid, c[pick], -1)
+            dist[pts] = np.where(valid, dm[rows, pick], 0)
         return best, dist
 
 

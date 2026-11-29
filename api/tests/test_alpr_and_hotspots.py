@@ -1,10 +1,11 @@
 """ALPR <-> CDR correlation, aoristic temporal weights, KDE hotspots, layers and tracks."""
 import math
 
+import numpy as np
 import pytest
+from sqlalchemy import text
 
-HOTSPOTS = {"Etobicoke - Hwy 401/427": (-79.585, 43.700), "Yorkdale - Hwy 401/400": (-79.455, 43.725),
-            "Mississauga Heartland": (-79.695, 43.610)}
+from corridorwatch.db import engine
 
 
 def _km(lon1, lat1, lon2, lat2):
@@ -47,37 +48,54 @@ def test_alpr_unknown_plate_404(client):
     assert client.get("/spatial/alpr-correlate/ZZZZ999").status_code == 404
 
 
+def _occ(offence=None):
+    with engine().connect() as c:
+        return c.execute(text("""SELECT ST_X(ST_Transform(geom, 26917)), ST_Y(ST_Transform(geom, 26917))
+                                 FROM investigative_events.occurrences
+                                 WHERE CAST(:o AS text) IS NULL OR offence_type = CAST(:o AS text)"""), {"o": offence}).all()
+
+
 def test_aoristic_weights_conserve_mass(client):
     b = client.get("/spatial/aoristic-hotspots").json()
-    assert b["occurrences"] == 1500
+    assert b["occurrences"] == len(_occ()) > 1000
     assert abs(b["total_weight"] - b["occurrences"]) < 1e-3
     assert abs(sum(map(sum, b["dow_hour"])) - b["occurrences"]) < 1e-2
 
 
 def test_aoristic_auto_theft_is_overnight(client):
+    """Overnight hours (22:00-05:59, a third of the day) carry clearly more than a third of the
+    auto-theft probability mass, and the peak hour falls in the small hours."""
     b = client.get("/spatial/aoristic-hotspots", params={"offence": "Auto Theft"}).json()
     h = b["hourly"]
     night = sum(h[x] for x in (22, 23, 0, 1, 2, 3, 4, 5))
-    assert night / b["total_weight"] > 0.6
-    assert max(range(24), key=lambda i: h[i]) in (23, 0, 1, 2)
-    assert h[14] < 0.01 * b["total_weight"]
+    assert night / b["total_weight"] > 1.15 * 8 / 24
+    assert max(range(24), key=lambda i: h[i]) in range(0, 7)
 
 
-def test_kde_hotspots_find_seeded_clusters(client):
-    cells = client.get("/spatial/aoristic-hotspots", params={"offence": "Auto Theft", "top": 200}).json()["kde"]["cells"]
+@pytest.mark.parametrize("offence", ["Auto Theft", "Break and Enter"])
+def test_kde_peak_matches_independent_density(client, offence):
+    """The PostGIS KDE peak must sit on the densest 750 m neighbourhood found independently
+    (brute-force neighbour counting over the raw occurrence points in Python)."""
+    cells = client.get("/spatial/aoristic-hotspots", params={"offence": offence, "top": 200}).json()["kde"]["cells"]
     dens = [c["density_per_km2"] for c in cells]
     assert dens == sorted(dens, reverse=True)
-    top = cells[0]
-    assert min(_km(top["lon"], top["lat"], *p) for p in HOTSPOTS.values()) < 1.5
-    for name, p in HOTSPOTS.items():
-        assert any(_km(c["lon"], c["lat"], *p) < 1.5 for c in cells), name
+    pts = np.array(_occ(offence))
+    best, best_n = None, -1
+    for i in range(0, len(pts), 3):
+        n = int((np.hypot(*(pts - pts[i]).T) < 750).sum())
+        if n > best_n:
+            best, best_n = pts[i], n
+    with engine().connect() as c:
+        lon, lat = c.execute(text("SELECT ST_X(g), ST_Y(g) FROM (SELECT ST_Transform(ST_SetSRID(ST_MakePoint(:x, :y), 26917), 4326) g) t"),
+                             {"x": float(best[0]), "y": float(best[1])}).one()
+    assert _km(cells[0]["lon"], cells[0]["lat"], lon, lat) < 1.0
 
 
 def test_kde_hour_filter_reduces_mass(client):
     allh = client.get("/spatial/aoristic-hotspots", params={"offence": "Auto Theft", "top": 1}).json()["kde"]["cells"][0]
     day = client.get("/spatial/aoristic-hotspots", params={"offence": "Auto Theft", "top": 1,
                                                            "hours": "10,11,12,13"}).json()["kde"]["cells"]
-    assert not day or day[0]["density_per_km2"] < 0.1 * allh["density_per_km2"]
+    assert not day or day[0]["density_per_km2"] < 0.6 * allh["density_per_km2"]
     assert client.get("/spatial/aoristic-hotspots", params={"hours": "25"}).status_code == 422
 
 
@@ -87,7 +105,7 @@ def test_layers_geojson(client):
         assert fc["type"] == "FeatureCollection" and fc["features"]
         assert fc["features"][0]["geometry"]["type"] == geom
     toronto = client.get("/layers/towers", params={"bbox": "-79.5,43.6,-79.3,43.8"}).json()["features"]
-    allt = client.get("/layers/towers").json()["features"]
+    allt = client.get("/layers/towers", params={"limit": 50000}).json()["features"]
     assert 0 < len(toronto) < len(allt)
     assert client.get("/layers/towers", params={"bbox": "1,2"}).status_code == 422
 

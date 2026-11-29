@@ -149,21 +149,35 @@ def kde_hotspots(conn: Connection, offence: str | None, t0: datetime, t1: dateti
 
 
 # ----------------------------------------------------------------- layers ---
+def feature_collection_text(conn: Connection, sql: str, params: dict, precision: int = 6) -> str:
+    """Whole FeatureCollection assembled in PostGIS and returned as one JSON string, so large
+    layers (18k real sector polygons) never get decoded into Python objects."""
+    return conn.execute(text(f"""
+        SELECT json_build_object('type', 'FeatureCollection', 'features', coalesce(json_agg(
+                 json_build_object('type', 'Feature', 'geometry', ST_AsGeoJSON(t.geom, {int(precision)})::json,
+                                   'properties', to_jsonb(t) - 'geom')), '[]'::json))::text
+        FROM ({sql}) t"""), params).scalar_one()
+
+
 def feature_collection(conn: Connection, sql: str, params: dict) -> dict:
-    feats = [json.loads(r[0]) for r in conn.execute(text(f"""
-        SELECT json_build_object('type', 'Feature', 'geometry', ST_AsGeoJSON(t.geom, 6)::json,
-                                 'properties', to_jsonb(t) - 'geom')::text FROM ({sql}) t"""), params)]
-    return {"type": "FeatureCollection", "features": feats}
+    return json.loads(feature_collection_text(conn, sql, params))
 
 
 BBOX = "ST_MakeEnvelope(:x0, :y0, :x1, :y1, 4326)"
 
 
-def layer(conn: Connection, name: str, bbox: tuple[float, float, float, float] | None, limit: int) -> dict:
-    p = dict(zip(("x0", "y0", "x1", "y1"), bbox or (-180, -90, 180, 90)), lim=limit)
+def layer(conn: Connection, name: str, bbox: tuple[float, float, float, float] | None, limit: int,
+          display_radius_m: float | None = None) -> str:
+    """`display_radius_m` (towers only) caps the drawn wedge length for legibility; the true
+    coverage radius stays in the max_radius_m property and in sector_geom used by the analytics."""
+    p = dict(zip(("x0", "y0", "x1", "y1"), bbox or (-180, -90, 180, 90)), lim=limit, dr=display_radius_m)
     sqls = {
-        "towers": f"""SELECT tower_id, site_id, carrier, azimuth_deg, beamwidth_deg, max_radius_m, place_code, source,
-                             sector_geom AS geom FROM gis_infrastructure.cell_towers
+        "towers": f"""SELECT tower_id, site_id, carrier, technology, frequency_mhz, azimuth_deg, beamwidth_deg, max_radius_m,
+                             place_code, source,
+                             CASE WHEN CAST(:dr AS float8) IS NULL THEN sector_geom
+                                  ELSE gis_infrastructure.fn_sector_wedge(site_geom, azimuth_deg, beamwidth_deg,
+                                         LEAST(max_radius_m, CAST(:dr AS float8)), 8) END AS geom
+                      FROM gis_infrastructure.cell_towers
                       WHERE sector_geom && {BBOX} LIMIT :lim""",
         "sites": f"""SELECT DISTINCT ON (site_id) site_id, carrier, place_code, site_geom AS geom
                      FROM gis_infrastructure.cell_towers WHERE site_geom && {BBOX} LIMIT :lim""",
@@ -175,7 +189,7 @@ def layer(conn: Connection, name: str, bbox: tuple[float, float, float, float] |
                                   window_hours, geom FROM investigative_events.occurrences WHERE geom && {BBOX} LIMIT :lim""",
         "places": "SELECT place_code, place_name, geom FROM gis_infrastructure.corridor_places LIMIT :lim",
     }
-    return feature_collection(conn, sqls[name], p)
+    return feature_collection_text(conn, sqls[name], p, precision=5)   # ~1 m, keeps the payload small
 
 
 def track(conn: Connection, ident: str, start: datetime, end: datetime, rings: bool = True) -> dict:

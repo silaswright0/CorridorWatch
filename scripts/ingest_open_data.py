@@ -55,25 +55,73 @@ def roads_fixture() -> list[dict]:
     return out
 
 
+# Routed extent of each highway inside the corridor: (start lon/lat, end lon/lat), west->east / south->north.
+ORN_ROUTE_ENDS = {
+    "401": ((-83.06, 42.25), (-79.14, 43.80)),     # Windsor terminus -> east Toronto
+    "403": ((-80.70, 43.12), (-79.63, 43.63)),     # Woodstock (401 jct) -> Mississauga (401/410 jct)
+    "6": ((-80.178, 43.451), (-80.27, 43.53)),     # Hanlon Expressway: 401 jct -> Guelph
+}
+# Longest straight gap that may be bridged per highway: 401 is co-signed Hwy 6 for ~3 km near Guelph;
+# 403 is co-signed QEW (different ROUTE_NUMBER) for ~22 km between Burlington and Oakville.
+ORN_MAX_BRIDGE_M = {"401": 6000, "403": 25000, "6": 3000}
+
+
 def roads_orn(path: Path, field: str | None) -> list[dict]:
+    """ORN Composite segments -> one continuous routed centre-line per highway.
+
+    ORN carries each carriageway, ramp and interchange piece as a separate segment, so the
+    segments are turned into a graph (vertices snapped to ~1 m) and a shortest path is taken
+    between the configured ends. Gaps where a highway is co-signed under another ROUTE_NUMBER
+    are bridged with straight links (limits in ORN_MAX_BRIDGE_M) and reported."""
     import geopandas as gpd
-    gdf = gpd.read_file(path, bbox=CORRIDOR_BBOX).to_crs(4326)
-    cand = [field] if field else [c for c in gdf.columns if re.search(r"(ROUTE|ROAD|STREET).*(NUM|NAME)", c, re.I)]
-    if not cand:
-        raise SystemExit(f"ORN: cannot find a route/name field; pass --orn-field (columns: {list(gdf.columns)})")
+    import networkx as nx
+    gdf = gpd.read_file(path).to_crs(4326)
+    route_col = field or "ROUTE_NUMBER"
     out = []
-    for hwy in ("401", "403", "6"):
-        pat = re.compile(rf"(?i)^(hwy|highway|king'?s highway)?\s*{hwy}\b|\b(hwy|highway)\s*{hwy}\b|^{hwy}$")
-        mask = np.zeros(len(gdf), dtype=bool)
-        for c in cand:
-            mask |= gdf[c].astype(str).str.strip().str.match(pat)
-        sub = gdf[mask]
+    for hwy, (a, b) in ORN_ROUTE_ENDS.items():
+        sub = gdf[gdf[route_col].astype(str).str.strip() == hwy]
+        # Only segments near the routed extent (Hwy 6 alone spans most of southern Ontario).
+        env = LineString([a, b]).envelope.buffer(0.12)
+        sub = sub[sub.geometry.intersects(env)]
         if sub.empty:
-            print(f"  ORN: no segments matched highway {hwy}")
+            print(f"  ORN: no segments for highway {hwy}")
             continue
-        merged = linemerge(list(sub.geometry.explode(index_parts=False)))
-        geom = merged if isinstance(merged, MultiLineString) else MultiLineString([merged])
-        out.append({"road_name": f"Highway {hwy}", "highway_num": hwy, "source": "ORN", "geom": geom})
+        g = nx.Graph()
+        key = lambda xy: (round(xy[0]), round(xy[1]))         # noqa: E731  (UTM metres -> 1 m snap)
+        for geom in sub.geometry.explode(index_parts=False):
+            pts = [TO_UTM.transform(x, y) for x, y in geom.coords]
+            for p, q in zip(pts, pts[1:]):
+                g.add_edge(key(p), key(q), w=math.dist(p, q), real=True)
+        comps = sorted(nx.connected_components(g), key=len, reverse=True)
+        bridges = 0
+        while len(comps) > 1:                                  # bridge nearest components (gap closing)
+            main = np.array(list(comps[0]), dtype=float)
+            best = None
+            for c in comps[1:]:
+                arr = np.array(list(c), dtype=float)
+                step = max(1, len(arr) // 400)
+                sub_arr = arr[::step]
+                d = np.hypot(main[:, None, 0] - sub_arr[None, :, 0], main[:, None, 1] - sub_arr[None, :, 1])
+                i, j = np.unravel_index(np.argmin(d), d.shape)
+                if best is None or d[i, j] < best[0]:
+                    best = (d[i, j], tuple(main[i]), tuple(sub_arr[j]))
+            if best[0] > ORN_MAX_BRIDGE_M[hwy]:
+                break
+            g.add_edge(best[1], best[2], w=best[0], real=False)
+            bridges += 1
+            comps = sorted(nx.connected_components(g), key=len, reverse=True)
+        nodes = np.array(list(g.nodes), dtype=float)
+
+        def nearest(lonlat):
+            x, y = TO_UTM.transform(*lonlat)
+            return tuple(nodes[np.argmin(np.hypot(nodes[:, 0] - x, nodes[:, 1] - y))])
+        path_nodes = nx.shortest_path(g, nearest(a), nearest(b), weight="w")
+        line_utm = LineString(path_nodes)
+        gap_m = sum(g[u][v]["w"] for u, v in zip(path_nodes, path_nodes[1:]) if not g[u][v]["real"])
+        print(f"  ORN {hwy}: {len(sub)} segments -> routed {line_utm.length / 1000:.1f} km "
+              f"({bridges} gap bridges, {gap_m / 1000:.1f} km bridged on route)")
+        out.append({"road_name": sub.iloc[0].get("FULL_STREET_NAME") or f"Highway {hwy}", "highway_num": hwy,
+                    "source": "ORN", "geom": MultiLineString([wgs(line_utm.simplify(2.0))])})
     return out
 
 
@@ -114,8 +162,76 @@ def towers_fixture(roads: list[dict], rng: random.Random) -> list[dict]:
     return rows
 
 
-def towers_ised(path: Path, colmap: dict) -> list[dict]:
+CARRIERS = {"Bell Mobility": "BELL", "Rogers Communications": "ROGERS", "FIDO SOLUTIONS": "ROGERS",
+            "Vid": "VIDEOTRON", "TELUS": "TELUS"}            # Vidéotron also operates Freedom Mobile's network
+
+
+def _radius_for(freq_mhz: float) -> float:
+    """Nominal macro-cell coverage radius by band (no clutter model available in the extract)."""
+    if freq_mhz < 1000:
+        return 7000.0
+    if freq_mhz < 2300:
+        return 4500.0
+    if freq_mhz < 3000:
+        return 3000.0
+    return 1500.0
+
+
+def towers_ised_official(path: Path, roads: list[dict], max_km: float = 10.0) -> list[dict]:
+    """Official ISED 'Terrestrial Spectrum Licence Site Data Extract' (Site_Data_Extract_FX.csv).
+
+    Keeps Ontario LTE / 5G sectors of the national cellular carriers inside the corridor box and
+    within `max_km` of a loaded highway or municipal anchor, then collapses band-level records to
+    one sector per (carrier, site, azimuth): lowest frequency (largest footprint), median beamwidth.
+    Licensee contact columns (names, emails, phones) are never read."""
     import pandas as pd
+    from shapely import STRtree
+    from shapely.geometry import Point as P
+    cols = {"licensee_name", "technology", "province_code", "latitude", "longitude", "tx_frequency",
+            "tx_ant_horiz_beamwidth", "tx_ant_azimuth", "location"}
+    lo0, la0, lo1, la1 = CORRIDOR_BBOX
+    keep = []
+    for ch in pd.read_csv(path, usecols=lambda c: c.strip().rstrip("*") in cols, dtype=str, chunksize=400_000,
+                          encoding="utf-8-sig", encoding_errors="replace"):
+        ch.columns = [c.strip().rstrip("*") for c in ch.columns]
+        ch = ch[(ch.province_code == "ON") & ch.technology.isin(["LTE", "5GNR", "5GDSS"])]
+        ch = ch.assign(lat=pd.to_numeric(ch.latitude, errors="coerce"), lon=pd.to_numeric(ch.longitude, errors="coerce"),
+                       az=pd.to_numeric(ch.tx_ant_azimuth, errors="coerce"), bw=pd.to_numeric(ch.tx_ant_horiz_beamwidth, errors="coerce"),
+                       f=pd.to_numeric(ch.tx_frequency, errors="coerce"))
+        ch = ch[ch.lon.between(lo0, lo1) & ch.lat.between(la0, la1) & ch.az.notna() & ch.f.notna()]
+        ch["carrier"] = ch.licensee_name.map(lambda n: next((v for k, v in CARRIERS.items() if str(n).startswith(k)), None))
+        keep.append(ch[ch.carrier.notna()])
+    df = pd.concat(keep)
+    df["bw"] = df.bw.where((df.bw > 0) & (df.bw < 360), 360.0)
+    df["az"] = df.az % 360
+    agg = (df.groupby(["carrier", "lat", "lon", "az"], as_index=False)
+             .agg(f=("f", "min"), bw=("bw", "median"), tech=("technology", lambda s: "/".join(sorted(set(s)))),
+                  location=("location", "first")))
+    # Proximity filter: near a highway or a municipal anchor (UTM metres).
+    anchors = [utm(max(r["geom"].geoms, key=lambda g: g.length)).buffer(max_km * 1000) for r in roads]
+    anchors += [P(*TO_UTM.transform(lon, lat)).buffer(max_km * 800) for _, lon, lat in PLACES.values()]
+    tree = STRtree(anchors)
+    xs, ys = TO_UTM.transform(agg.lon.values, agg.lat.values)
+    near = np.array([len(tree.query(P(x, y), predicate="intersects")) > 0 for x, y in zip(xs, ys)])
+    agg = agg[near].reset_index(drop=True)
+    rows = []
+    for r in agg.itertuples():
+        site = f"{r.lat:.5f}_{r.lon:.5f}"
+        rows.append({"tower_id": f"{r.carrier}-{site}-{int(round(r.az)):03d}", "site_id": f"{r.carrier}-{site}",
+                     "carrier": r.carrier, "technology": r.tech[:12], "frequency_mhz": float(r.f),
+                     "azimuth_deg": float(r.az), "beamwidth_deg": float(r.bw), "max_radius_m": _radius_for(r.f),
+                     "source": "ISED_SMS", "lon": float(r.lon), "lat": float(r.lat)})
+    rows = list({r["tower_id"]: r for r in rows}.values())
+    print(f"  ISED: {len(df)} band records -> {len(rows)} sectors within {max_km} km of the corridor "
+          f"({len({r['site_id'] for r in rows})} sites)")
+    return rows
+
+
+def towers_ised(path: Path, colmap: dict, roads: list[dict] | None = None) -> list[dict]:
+    import pandas as pd
+    with path.open(encoding="utf-8-sig", errors="replace") as fh:
+        if "licensee_name" in fh.readline() and not colmap:
+            return towers_ised_official(path, roads or [])
     df = pd.read_csv(path, dtype=str, encoding_errors="replace")
     need = {"lat", "lon", "azimuth_deg"}
     if not need <= set(colmap):
@@ -194,7 +310,7 @@ def occurrences_tps(path: Path) -> list[dict]:
     start = stamp(col("OCC_DATE"), col("OCC_HOUR"))
     end = stamp(col("REPORT_DATE"), col("REPORT_HOUR"))
     out = pd.DataFrame({
-        "occ_id": col("EVENT_UNIQUE_ID", "OBJECTID"), "offence_type": col("MCI_CATEGORY", "OFFENCE"),
+        "occ_id": col("EVENT_UNIQUE_ID", "OBJECTID"), "offence_type": col("CSI_CATEGORY", "MCI_CATEGORY", "OFFENCE"),
         "premises_type": col("PREMISES_TYPE"), "neighbourhood": col("NEIGHBOURHOOD_158", "NEIGHBOURHOOD_140"),
         "lon": pd.to_numeric(col("LONG_WGS84", "X"), errors="coerce"), "lat": pd.to_numeric(col("LAT_WGS84", "Y"), errors="coerce"),
         "start": start, "end": end})
@@ -221,7 +337,7 @@ def main() -> int:
     rng = random.Random(args.seed)
 
     roads = roads_orn(args.orn, args.orn_field) if args.orn else roads_fixture()
-    towers = towers_ised(args.ised_csv, args.ised_map) if args.ised_csv else towers_fixture(roads, rng)
+    towers = towers_ised(args.ised_csv, args.ised_map, roads) if args.ised_csv else towers_fixture(roads, rng)
     occs = occurrences_tps(args.tps_csv) if args.tps_csv else occurrences_fixture(rng)
 
     with psycopg.connect(args.dsn) as conn, conn.cursor() as cur:

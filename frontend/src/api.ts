@@ -107,7 +107,7 @@ export interface ReplayEvent {
 
 export const api = {
   meta: () => get<Meta>("/meta"),
-  layer: (name: string) => get<FC>(`/layers/${name}`),
+  layer: (name: string, limit = 5000, display_radius_m?: number) => get<FC>(`/layers/${name}${qs({ limit, display_radius_m })}`),
   cotravelers: (p: { min_towers: number; min_municipalities: number; min_days: number }) =>
     get<{ results: CoTraveler[] }>(`/spatial/cotravelers${qs(p)}`),
   alpr: (plate: string, fuzzy: boolean) =>

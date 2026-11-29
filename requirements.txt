@@ -14,3 +14,4 @@ sqlalchemy==2.0.36
 redis==5.2.1
 pytest==8.3.4
 httpx==0.28.1
+networkx==3.4.2
