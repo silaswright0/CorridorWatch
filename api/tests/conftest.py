@@ -18,9 +18,15 @@ def key() -> dict:
     return json.loads((ROOT / "data" / "ground_truth" / "corridor_answer_key.json").read_text(encoding="utf-8"))
 
 
+SUP = {"X-Analyst-Id": "supervisor_01"}
+A1 = {"X-Analyst-Id": "analyst_01"}
+A2 = {"X-Analyst-Id": "analyst_02"}
+
+
 @pytest.fixture(scope="session")
 def client() -> TestClient:
-    return TestClient(app)
+    """Defaults to the supervisor identity; Charter-scope tests override the header per call."""
+    return TestClient(app, headers=SUP)
 
 
 @pytest.fixture(scope="session")

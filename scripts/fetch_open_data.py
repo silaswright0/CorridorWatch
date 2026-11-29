@@ -3,7 +3,7 @@
 Download the real open datasets used by ingest_open_data.py into data/open_data/<source>/.
 
   ised/  Terrestrial Spectrum Licence Site Data Extract (ISED SMS), official monthly zip
-  orn/   Ontario Road Network (ORN) Composite segments for Hwy 401 / 403 / 6 (ArcGIS query -> GeoJSON)
+  orn/   Ontario Road Network (ORN) Composite: Hwy 401 / 403 / 6 segments, plus every road class in the corridor
   tps/   Toronto Police Service Major Crime Indicators: Auto Theft + Break and Enter (ArcGIS query -> CSV)
 
 Each file gets a .sha256 sidecar and an entry in data/open_data/SOURCES.json (URL, retrieved_at, bytes, sha256).
@@ -101,6 +101,45 @@ def fetch_orn(sources: dict):
     _record(sources, "orn_segments", path, ORN_URL, {"where": where, "bbox": CORRIDOR_BBOX, "features": len(feats)})
 
 
+def fetch_orn_all(sources: dict):
+    """Every ORN Composite segment (all road classes) in the corridor box, streamed to GeoJSON."""
+    out = ROOT / "orn"
+    out.mkdir(parents=True, exist_ok=True)
+    fields = ["OBJECTID", "FULL_STREET_NAME", "ROAD_CLASS", "ROUTE_NUMBER", "SPEED_LIMIT", "NUMBER_OF_LANES",
+              "DIRECTION_OF_TRAFFIC_FLOW", "L_STANDARD_MUNICIPALITY", "JURISDICTION"]
+    # The service rejects a single query over the whole corridor, so tile it into 0.25° cells and
+    # de-duplicate segments that cross cell edges by OBJECTID.
+    x0, y0, x1, y1 = map(float, CORRIDOR_BBOX.split(","))
+    step = 0.25
+    path = out / "orn_all_roads_corridor.geojson"
+    seen: set[int] = set()
+    n = 0
+    print("ORN composite, all road classes (tiled) …")
+    with path.open("w", encoding="utf-8") as fh:
+        fh.write('{"type":"FeatureCollection","features":[')
+        x = x0
+        while x < x1:
+            y = y0
+            while y < y1:
+                cell = f"{x},{y},{min(x + step, x1)},{min(y + step, y1)}"
+                params = {"where": "OBJECTID>0", "geometry": cell, "geometryType": "esriGeometryEnvelope", "inSR": 4326,
+                          "spatialRel": "esriSpatialRelIntersects", "outFields": ",".join(fields), "outSR": 4326,
+                          "f": "geojson", "orderByFields": "OBJECTID"}
+                for page in _arcgis_pages(ORN_URL, params):
+                    for f in page:
+                        oid = f.get("properties", {}).get("OBJECTID")
+                        if oid in seen:
+                            continue
+                        seen.add(oid)
+                        fh.write(("," if n else "") + json.dumps(f, separators=(",", ":")))
+                        n += 1
+                y += step
+            print(f"  lon {x:.2f}: {n} segments")
+            x += step
+        fh.write("]}")
+    _record(sources, "orn_all_roads", path, ORN_URL, {"where": "1=1", "bbox": CORRIDOR_BBOX, "features": n})
+
+
 def fetch_tps(sources: dict, start: str, end: str):
     out = ROOT / "tps"
     out.mkdir(parents=True, exist_ok=True)
@@ -128,16 +167,18 @@ def fetch_tps(sources: dict, start: str, end: str):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", choices=["ised", "orn", "tps"], action="append")
+    ap.add_argument("--only", choices=["ised", "orn", "orn_all", "tps"], action="append")
     ap.add_argument("--tps-start", default="2025-10-01")
     ap.add_argument("--tps-end", default="2026-10-01")
     args = ap.parse_args()
     ROOT.mkdir(parents=True, exist_ok=True)
     src_file = ROOT / "SOURCES.json"
     sources = json.loads(src_file.read_text(encoding="utf-8")) if src_file.exists() else {}
-    todo = args.only or ["orn", "tps", "ised"]
+    todo = args.only or ["orn", "orn_all", "tps", "ised"]
     if "orn" in todo:
         fetch_orn(sources)
+    if "orn_all" in todo:
+        fetch_orn_all(sources)
     if "tps" in todo:
         fetch_tps(sources, args.tps_start, args.tps_end)
     if "ised" in todo:

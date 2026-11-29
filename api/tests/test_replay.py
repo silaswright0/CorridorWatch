@@ -7,7 +7,9 @@ from urllib.parse import urlencode
 
 from sqlalchemy import text
 
-from corridorwatch.db import engine, redis_client
+from corridorwatch.db import Analyst, engine, redis_client, scoped
+
+SUPV = Analyst(id="supervisor_01", role="supervisor")
 from corridorwatch.services import replay
 
 
@@ -18,22 +20,25 @@ def _window(key, hours=2):
 
 def test_ws_replay_streams_all_events_in_order(client, key):
     s, e = _window(key)
-    with engine().connect() as c:
+    with scoped(SUPV) as c:
+        n_cad = c.execute(text("SELECT count(*) FROM investigative_events.cad_events WHERE received_utc >= :s AND received_utc < :e"),
+                          {"s": s, "e": e}).scalar_one()
         n_cdr = c.execute(text("SELECT count(*) FROM investigative_events.cdr_pings WHERE ping_utc >= :s AND ping_utc < :e"),
                           {"s": s, "e": e}).scalar_one()
         n_alpr = c.execute(text("SELECT count(*) FROM investigative_events.alpr_reads WHERE read_utc >= :s AND read_utc < :e"),
                            {"s": s, "e": e}).scalar_one()
     got = []
-    qs = urlencode({"start": s.isoformat(), "end": e.isoformat(), "speed": 0})
+    qs = urlencode({"start": s.isoformat(), "end": e.isoformat(), "speed": 0, "analyst": "supervisor_01"})
     with client.websocket_connect(f"/ws/replay?{qs}") as ws:
         hello = ws.receive_json()
-        assert hello["type"] == "start" and hello["events"] == n_cdr + n_alpr
+        assert hello["type"] == "start" and hello["events"] == n_cdr + n_alpr + n_cad
         while True:
             ev = ws.receive_json()
             if ev["type"] == "end":
                 break
             got.append(ev)
-    assert len(got) == n_cdr + n_alpr
+    assert len(got) == n_cdr + n_alpr + n_cad
+    assert sum(1 for g in got if g["type"] == "CAD") == n_cad > 0
     assert sum(1 for g in got if g["type"] == "ALPR") == n_alpr > 0
     ts = [g["ts"] for g in got]
     assert ts == sorted(ts)
@@ -43,7 +48,7 @@ def test_ws_replay_streams_all_events_in_order(client, key):
 
 def test_replay_pacing_respects_speed(key):
     s, _ = _window(key)
-    events = replay.fetch_events(s, s + timedelta(minutes=30))
+    events = replay.fetch_events(SUPV, s, s + timedelta(minutes=30))
     span = (datetime.fromisoformat(events[-1]["ts"]) - datetime.fromisoformat(events[0]["ts"])).total_seconds()
 
     async def go():
@@ -63,7 +68,7 @@ def test_replay_pacing_respects_speed(key):
 
 def test_live_rtoc_stream_tail(client, key):
     s, _ = _window(key)
-    events = replay.fetch_events(s, s + timedelta(minutes=20))[:25]
+    events = replay.fetch_events(SUPV, s, s + timedelta(minutes=20))[:25]
 
     def produce():
         time.sleep(0.5)
@@ -74,7 +79,7 @@ def test_live_rtoc_stream_tail(client, key):
         asyncio.run(go())
 
     th = threading.Thread(target=produce)
-    with client.websocket_connect("/ws/rtoc") as ws:
+    with client.websocket_connect("/ws/rtoc?analyst=supervisor_01") as ws:
         th.start()
         got = [ws.receive_json() for _ in range(len(events) + 1)]
     th.join()

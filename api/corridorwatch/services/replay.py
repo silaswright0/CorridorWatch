@@ -1,6 +1,6 @@
 """Real-Time Operations Centre (RTOC) replay over Redis Streams.
 
-Producer: reads CDR pings + ALPR reads for a window, in time order, and XADDs them to a stream,
+Producer: reads CDR pings, ALPR reads and 911 CAD events (warrant-scoped) for a window, in time order, and XADDs them to a stream,
           pacing by `speed` (simulated seconds per wall-clock second). A final {"type":"end"}
           marker closes the replay.
 Consumer: the WebSocket endpoints XREAD the stream and forward each event as JSON.
@@ -13,7 +13,7 @@ from datetime import datetime
 
 from sqlalchemy import text
 
-from ..db import engine
+from ..db import Analyst, audit, scoped
 
 EVENTS_SQL = """
 SELECT * FROM (
@@ -28,15 +28,24 @@ SELECT * FROM (
   SELECT 'ALPR', a.read_id::text, a.read_utc, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
          ST_X(g.geom), ST_Y(g.geom), NULL, NULL, a.plate_number, a.gantry_id, a.confidence_pct
   FROM investigative_events.alpr_reads a JOIN gis_infrastructure.alpr_gantries g USING (gantry_id)
-  WHERE a.read_utc >= :s AND a.read_utc < :e AND :alpr) ev
+  WHERE a.read_utc >= :s AND a.read_utc < :e AND :alpr
+  UNION ALL
+  SELECT 'CAD', c.cad_id, c.received_utc, NULL, NULL, c.event_type, NULL, NULL, NULL, NULL, NULL,
+         ST_X(c.geom), ST_Y(c.geom), NULL, NULL, c.reported_plate, NULL, c.priority::float
+  FROM investigative_events.cad_events c
+  WHERE c.received_utc >= :s AND c.received_utc < :e AND :cad) ev
 ORDER BY ts, id
 LIMIT :lim
 """
 
 
-def fetch_events(start: datetime, end: datetime, cdr: bool = True, alpr: bool = True, limit: int = 200_000) -> list[dict]:
-    with engine().connect() as c:
-        rows = c.execute(text(EVENTS_SQL), {"s": start, "e": end, "cdr": cdr, "alpr": alpr, "lim": limit}).mappings().all()
+def fetch_events(analyst: Analyst, start: datetime, end: datetime, cdr: bool = True, alpr: bool = True, cad: bool = True,
+                 limit: int = 200_000) -> list[dict]:
+    """Events visible to `analyst` (RLS-scoped). For CAD rows, `event_type` holds the call type and
+    `confidence_pct` the priority."""
+    with scoped(analyst) as c:
+        rows = c.execute(text(EVENTS_SQL), {"s": start, "e": end, "cdr": cdr, "alpr": alpr, "cad": cad, "lim": limit}).mappings().all()
+        audit(c, "RTOC_REPLAY", None, {"start": start, "end": end, "events": len(rows)})
     out = []
     for r in rows:
         d = {k: v for k, v in dict(r).items() if v is not None}

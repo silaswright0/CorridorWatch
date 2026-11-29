@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlprDevice, AlprRead, Aoristic, api, CoTraveler } from "../api";
+import { AlprDevice, AlprRead, Aoristic, api, CadMatch, CadProps, CoTraveler } from "../api";
 
 const fmt = (s: string) => new Date(s).toLocaleString("en-CA", { timeZone: "America/Toronto", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -110,12 +110,14 @@ export function AlprPanel({ onReads, onPickDevice, onError, plates }: {
 }
 
 // --------------------------------------------------------------- aoristic --
-export function AoristicPanel({ data, offence, setOffence, hours, setHours }: {
+export function AoristicPanel({ data, offence, setOffence, hours, setHours, bandwidth, setBandwidth }: {
   data: Aoristic | null;
   offence: string;
   setOffence: (o: string) => void;
   hours: number[];
   setHours: (h: number[]) => void;
+  bandwidth: number;
+  setBandwidth: (m: number) => void;
 }) {
   const max = Math.max(1e-9, ...(data?.hourly ?? [0]));
   const toggle = (h: number) => setHours(hours.includes(h) ? hours.filter((x) => x !== h) : [...hours, h].sort((a, b) => a - b));
@@ -126,6 +128,13 @@ export function AoristicPanel({ data, offence, setOffence, hours, setHours }: {
         <option value="Break and Enter">Break and Enter</option>
         <option value="">All offences</option>
       </select>
+      <label className="flex items-center gap-2 text-xs">
+        <span className="text-slate-400">KDE bandwidth</span>
+        <select className="input text-xs" value={bandwidth} onChange={(e) => setBandwidth(Number(e.target.value))}>
+          {[250, 500, 750, 1000].map((m) => <option key={m} value={m}>{m} m</option>)}
+        </select>
+        <span className="text-[10px] text-slate-500">same on screen at every zoom</span>
+      </label>
       <p className="text-[11px] text-slate-400">
         Aoristic weight: each occurrence’s probability spread uniformly across its reporting window, summed per local hour.
         Click bars to restrict the KDE hotspot surface to those hours.
@@ -160,6 +169,71 @@ export function AoristicPanel({ data, offence, setOffence, hours, setHours }: {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+// -------------------------------------------------------------------- CAD --
+const PRIORITY = ["", "P1 emergency", "P2 urgent", "P3", "P4", "P5"];
+export function CadPanel({ events, t, onFly, onError }: {
+  events: CadProps[] | null;
+  t: number;
+  onFly: (lon: number, lat: number) => void;
+  onError: (e: unknown) => void;
+}) {
+  const [ident, setIdent] = useState("");
+  const [plate, setPlate] = useState("");
+  const [res, setRes] = useState<CadMatch[] | null>(null);
+  const run = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!ident) return;
+    try {
+      setRes((await api.cadCorrelate(ident.trim(), plate.trim() || null)).results);
+    } catch (err) {
+      onError(err);
+    }
+  };
+  const recent = (events ?? []).filter((c) => Math.abs(Date.parse(c.received_utc) - t) < 2 * 3600e3)
+    .sort((a, b) => Date.parse(b.received_utc) - Date.parse(a.received_utc)).slice(0, 25);
+  return (
+    <div className="p-3 space-y-3">
+      <p className="text-[11px] text-slate-400">
+        911 CAD calls (synthetic). Agency records: visible to analysts, every access audited. Correlation uses only the
+        device pings your authorizations cover.
+      </p>
+      <form onSubmit={run} className="space-y-2">
+        <input className="input w-full font-mono text-xs" placeholder="MSISDN or IMEI" value={ident} onChange={(e) => setIdent(e.target.value)} />
+        <div className="flex gap-2">
+          <input className="input flex-1 font-mono text-xs uppercase" placeholder="plate (optional)" value={plate} onChange={(e) => setPlate(e.target.value.toUpperCase())} />
+          <button className="btn-primary">Correlate</button>
+        </div>
+      </form>
+      {res && (
+        <div>
+          <div className="label mb-1">{res.length} calls near this device (±120 min, ring ≤ 300 m)</div>
+          {res.map((c) => (
+            <button key={c.cad_id} className="row" onClick={() => onFly(c.lon, c.lat)}>
+              <div className="flex gap-2 items-center">
+                <span className="font-mono text-[10px] text-slate-400">{c.cad_id}</span>
+                {c.plate_match && <span className="chip text-emerald-300">plate match</span>}
+                <span className="ml-auto text-slate-500">{fmt(c.received_utc)}</span>
+              </div>
+              <div>{c.event_type} · {c.municipality}{c.reported_plate ? ` · plate "${c.reported_plate}"` : ""}</div>
+              <div className="text-slate-500">{c.supporting_pings} pings · nearest {c.nearest_ping_min} min · ring {c.ring_distance_m} m</div>
+            </button>
+          ))}
+        </div>
+      )}
+      <div>
+        <div className="label mb-1">Calls within ±2 h of the scrubber ({recent.length})</div>
+        {recent.map((c) => (
+          <div key={c.cad_id} className="text-[10px] font-mono text-slate-400 flex gap-2">
+            <span>{fmt(c.received_utc)}</span>
+            <span className={c.priority <= 2 ? "text-rose-300" : ""}>{PRIORITY[c.priority]}</span>
+            <span className="truncate">{c.event_type} · {c.municipality}</span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

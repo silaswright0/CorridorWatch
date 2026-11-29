@@ -9,6 +9,7 @@ Real open-data inputs (each optional; pass a local file you downloaded):
                beamwidth_deg, frequency_mhz, technology.
   --orn        Ontario Road Network (ORN) layer (GeoPackage / Shapefile / GeoJSON / FGDB).
                Segments whose --orn-field matches Hwy 401 / 403 / 6 are dissolved per highway.
+  --orn-all    ORN Composite GeoJSON with every road class -> road_segments (vector-tile basemap, CAD placement).
   --tps-csv    TPS Public Safety Data Portal export (Auto Theft or Break and Enter, MCI layout:
                EVENT_UNIQUE_ID, OCC_DATE, OCC_HOUR, REPORT_DATE, REPORT_HOUR, PREMISES_TYPE,
                MCI_CATEGORY|OFFENCE, NEIGHBOURHOOD_158, LAT_WGS84, LONG_WGS84).
@@ -123,6 +124,32 @@ def roads_orn(path: Path, field: str | None) -> list[dict]:
         out.append({"road_name": sub.iloc[0].get("FULL_STREET_NAME") or f"Highway {hwy}", "highway_num": hwy,
                     "source": "ORN", "geom": MultiLineString([wgs(line_utm.simplify(2.0))])})
     return out
+
+
+def load_road_segments(cur, path: Path) -> int:
+    """Every ORN Composite segment (all road classes) -> gis_infrastructure.road_segments."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    cur.execute("""CREATE TEMP TABLE _seg (seg_id bigint, street_name text, road_class text, route_number text,
+                   speed_limit smallint, lanes smallint, municipality text, jurisdiction text, gj text) ON COMMIT DROP""")
+    with cur.copy("COPY _seg FROM STDIN") as cp:
+        for f in data["features"]:
+            if not f.get("geometry"):
+                continue
+            p = f["properties"]
+            num = lambda v: int(v) if isinstance(v, (int, float)) and v > 0 else None   # noqa: E731
+            cp.write_row((p["OBJECTID"], p.get("FULL_STREET_NAME"), p.get("ROAD_CLASS") or None, p.get("ROUTE_NUMBER") or None,
+                          num(p.get("SPEED_LIMIT")), num(p.get("NUMBER_OF_LANES")), p.get("L_STANDARD_MUNICIPALITY"),
+                          p.get("JURISDICTION"), json.dumps(f["geometry"])))
+    cur.execute("TRUNCATE gis_infrastructure.road_segments")
+    cur.execute("""INSERT INTO gis_infrastructure.road_segments
+                   SELECT DISTINCT ON (seg_id) seg_id, street_name, road_class, route_number, speed_limit, lanes,
+                          municipality, jurisdiction, g, ST_Transform(g, 3857)
+                   FROM (SELECT *, ST_Multi(ST_SetSRID(ST_GeomFromGeoJSON(gj), 4326))::geometry(MultiLineString, 4326) AS g
+                         FROM _seg) s
+                   WHERE NOT ST_IsEmpty(g)""")
+    n = cur.rowcount
+    cur.execute("ANALYZE gis_infrastructure.road_segments")
+    return n
 
 
 # ------------------------------------------------------------------ towers --
@@ -332,6 +359,7 @@ def main() -> int:
     ap.add_argument("--ised-map", type=json.loads, default={})
     ap.add_argument("--orn", type=Path)
     ap.add_argument("--orn-field")
+    ap.add_argument("--orn-all", type=Path, help="ORN Composite GeoJSON with every road class (road_segments)")
     ap.add_argument("--tps-csv", type=Path)
     args = ap.parse_args()
     rng = random.Random(args.seed)
@@ -342,9 +370,12 @@ def main() -> int:
 
     with psycopg.connect(args.dsn) as conn, conn.cursor() as cur:
         cur.execute("""TRUNCATE investigative_events.cdr_pings, investigative_events.alpr_reads,
+                       investigative_events.cad_events,
                        investigative_events.occurrences, gis_infrastructure.alpr_gantries,
                        gis_infrastructure.cell_towers, gis_infrastructure.road_network,
                        gis_infrastructure.corridor_places RESTART IDENTITY""")
+        if args.orn_all:
+            print(f"  road_segments: {load_road_segments(cur, args.orn_all)} ORN segments (all classes)")
         for code, (name, lon, lat) in PLACES.items():
             cur.execute("INSERT INTO gis_infrastructure.corridor_places VALUES (%s,%s,ST_SetSRID(ST_MakePoint(%s,%s),4326))",
                         (code, name, lon, lat))

@@ -1,5 +1,5 @@
 # CorridorWatch — postgis + redis + api + frontend (nginx).
-# RAM budget: postgis 768 MB + redis 128 MB ≈ 0.9 GB.
+# No container memory caps (local workstation budget ~10 GB).
 name: corridorwatch
 
 services:
@@ -13,18 +13,19 @@ services:
       TZ: UTC
     command: >
       postgres
-      -c shared_buffers=192MB
-      -c effective_cache_size=512MB
-      -c work_mem=16MB
-      -c maintenance_work_mem=128MB
+      -c shared_buffers=1GB
+      -c effective_cache_size=3GB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_parallel_workers_per_gather=4
       -c max_connections=40
       -c timezone=UTC
     ports:
       - "${POSTGRES_PORT:-5434}:5432"
     volumes:
       - ./postgis/init.sql:/docker-entrypoint-initdb.d/20_corridorwatch.sql:ro
+      - ./postgis/migrations/002_roads_cad_governance.sql:/docker-entrypoint-initdb.d/30_migration_002.sql:ro
       - cw_pgdata:/var/lib/postgresql/data
-    mem_limit: 768m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -34,10 +35,9 @@ services:
   redis:
     image: redis:7.4-alpine
     container_name: cw-redis
-    command: ["redis-server", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction", "--appendonly", "no"]
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction", "--appendonly", "no"]
     ports:
       - "${REDIS_PORT:-6380}:6379"
-    mem_limit: 128m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -52,6 +52,7 @@ services:
     restart: unless-stopped
     environment:
       CW_API_DSN: postgresql://cw_reader:cw_reader_dev_only@postgis:5432/${POSTGRES_DB:-corridorwatch}
+      CW_SCOPED_DSN: postgresql://cw_api:cw_api_dev_only@postgis:5432/${POSTGRES_DB:-corridorwatch}
       CW_REDIS_URL: redis://redis:6379/0
       CW_CORS: http://localhost:5174
     ports:
@@ -59,7 +60,6 @@ services:
     depends_on:
       postgis: {condition: service_healthy}
       redis: {condition: service_healthy}
-    mem_limit: 192m
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
       interval: 10s
@@ -75,7 +75,6 @@ services:
       - "${FRONTEND_PORT:-8082}:80"
     depends_on:
       api: {condition: service_healthy}
-    mem_limit: 64m
 
 volumes:
   cw_pgdata:

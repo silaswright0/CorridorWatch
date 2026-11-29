@@ -201,3 +201,52 @@ def track(conn: Connection, ident: str, start: datetime, end: datetime, rings: b
         FROM investigative_events.cdr_pings p JOIN gis_infrastructure.cell_towers t USING (tower_id)
         WHERE (p.msisdn = :i OR p.imei = :i) AND p.ping_utc >= :s AND p.ping_utc < :e
         ORDER BY p.ping_utc""", {"i": ident, "s": start, "e": end})
+
+
+# -------------------------------------------------------------------- CAD ---
+CAD_CORRELATE_SQL = """
+WITH p AS (SELECT ping_id, ping_utc, ta_ring_geom FROM investigative_events.cdr_pings WHERE msisdn = :i OR imei = :i)
+SELECT c.cad_id, c.event_type, c.priority, c.received_utc, c.municipality, c.location_text, c.reported_plate,
+       c.narrative, c.disposition, ST_X(c.geom) AS lon, ST_Y(c.geom) AS lat,
+       count(*) AS supporting_pings,
+       round(min(abs(extract(epoch FROM p.ping_utc - c.received_utc)))::numeric / 60, 1) AS nearest_ping_min,
+       round(min(ST_Distance(ST_Transform(p.ta_ring_geom, 26917), ST_Transform(c.geom, 26917)))::numeric) AS ring_distance_m,
+       CASE WHEN CAST(:plate AS text) IS NULL OR c.reported_plate IS NULL THEN false
+            WHEN CAST(:plate AS text) LIKE c.reported_plate || '%' THEN true
+            WHEN length(c.reported_plate) = length(CAST(:plate AS text))
+                 AND levenshtein(c.reported_plate, CAST(:plate AS text)) <= 1 THEN true
+            ELSE false END AS plate_match,
+       (array_agg(p.ping_id::text ORDER BY p.ping_utc))[1:5] AS sample_ping_ids
+FROM investigative_events.cad_events c
+JOIN p ON p.ping_utc BETWEEN c.received_utc - make_interval(mins => :m) AND c.received_utc + make_interval(mins => :m)
+      AND ST_DWithin(ST_Transform(p.ta_ring_geom, 26917), ST_Transform(c.geom, 26917), :d)
+WHERE c.event_type = ANY(:types) OR CAST(:all_types AS boolean)
+GROUP BY c.cad_id
+ORDER BY plate_match DESC, ring_distance_m, nearest_ping_min
+LIMIT :lim
+"""
+SUSPICIOUS_TYPES = ["Suspicious Vehicle", "Suspicious Person", "Hotel Complaint - HT Indicators"]
+
+
+def cad_correlate(conn: Connection, ident: str, plate: str | None, minutes: int = 120, meters: float = 300,
+                  all_types: bool = False, limit: int = 50) -> list[dict]:
+    """CAD calls that the device's own (warrant-scoped) pings place it near: a ping's TA ring within
+    `meters` of the call location, within +-`minutes` of the call. A caller-reported plate that matches
+    `plate` (prefix or one OCR-style character) is flagged and ranked first."""
+    rows = conn.execute(text(CAD_CORRELATE_SQL), {"i": ident, "plate": plate.upper() if plate else None, "m": minutes,
+                                                  "d": meters, "types": SUSPICIOUS_TYPES, "all_types": all_types,
+                                                  "lim": limit}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def cad_layer(conn: Connection, start, end, types: list[str] | None, limit: int) -> str:
+    return feature_collection_text(conn, """
+        SELECT cad_id, event_type, priority, received_utc, cleared_utc, disposition, municipality, location_text,
+               reported_plate, geom
+        FROM investigative_events.cad_events
+        WHERE received_utc >= :s AND received_utc < :e AND (CAST(:t AS text[]) IS NULL OR event_type = ANY(CAST(:t AS text[])))
+        ORDER BY received_utc LIMIT :lim""", {"s": start, "e": end, "t": types, "lim": limit}, precision=5)
+
+
+def roads_mvt(conn: Connection, z: int, x: int, y: int) -> bytes:
+    return bytes(conn.execute(text("SELECT gis_infrastructure.fn_roads_mvt(:z, :x, :y)"), {"z": z, "x": x, "y": y}).scalar_one() or b"")

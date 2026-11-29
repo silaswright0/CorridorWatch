@@ -12,12 +12,14 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "api"))
-from corridorwatch.db import LIVE_STREAM, redis_client  # noqa: E402
+from corridorwatch.db import LIVE_STREAM, Analyst, redis_client  # noqa: E402
 from corridorwatch.services import replay  # noqa: E402
 
 
 async def run(args):
-    events = replay.fetch_events(args.start, args.end, not args.no_cdr, not args.no_alpr)
+    # The shared live stream is supervisor-scoped (and /ws/rtoc only admits supervisors).
+    events = replay.fetch_events(Analyst(id="rtoc_feed", role="supervisor"), args.start, args.end,
+                                 not args.no_cdr, not args.no_alpr, not args.no_cad)
     print(f"publishing {len(events)} events to {args.stream} at {args.speed}x")
     r = redis_client()
     try:
@@ -34,4 +36,5 @@ if __name__ == "__main__":
     ap.add_argument("--stream", default=LIVE_STREAM)
     ap.add_argument("--no-cdr", action="store_true")
     ap.add_argument("--no-alpr", action="store_true")
+    ap.add_argument("--no-cad", action="store_true")
     asyncio.run(run(ap.parse_args()))

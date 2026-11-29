@@ -124,4 +124,5 @@ def test_track_returns_ta_rings(client, key):
 def test_meta_and_health(client):
     m = client.get("/meta").json()
     assert m["counts"]["investigative_events.cdr_pings"] > 40000 and m["tower_sources"]
+    assert m["counts"]["gis_infrastructure.road_segments"] > 300000
     assert client.get("/health").json()["status"] == "ok"

@@ -1,12 +1,13 @@
 import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 import type { Layer, PickingInfo } from "@deck.gl/core";
-import { PathLayer, PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
+import { PathLayer, PolygonLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlprRead, Aoristic, api, FC, Meta, Position, replaySocket, ReplayEvent, TrackProps } from "./api";
+import { ANALYSTS, AlprRead, Aoristic, api, CadProps, FC, getAnalyst, Meta, Position, replaySocket, ReplayEvent, setAnalyst, TrackProps } from "./api";
 import MapView from "./components/MapView";
-import { AlprPanel, AoristicPanel, CoTravelerPanel } from "./components/Panels";
+import { AlprPanel, AoristicPanel, CadPanel, CoTravelerPanel } from "./components/Panels";
 
-type Tab = "layers" | "cotravel" | "alpr" | "aoristic";
+type Tab = "layers" | "cotravel" | "alpr" | "cad" | "aoristic";
+const PRIO_COLOR: Record<number, [number, number, number]> = { 1: [244, 63, 94], 2: [251, 146, 60], 3: [250, 204, 21], 4: [148, 163, 184], 5: [100, 116, 139] };
 type RGB = [number, number, number];
 const TRACK_COLORS: RGB[] = [[244, 63, 94], [34, 211, 238], [163, 230, 53], [245, 158, 11], [192, 132, 252], [251, 113, 133]];
 const CARRIER: Record<string, RGB> = {
@@ -15,6 +16,11 @@ const CARRIER: Record<string, RGB> = {
 };
 const carrierColor = (c: unknown): RGB => CARRIER[String(c)] ?? [148, 163, 184];
 const TZ = "America/Toronto";
+// Web-Mercator ground resolution (m/px) at a latitude and zoom (512-px tiles, as MapLibre uses).
+const metresPerPixel = (zoom: number, lat: number) => (40075016.686 * Math.cos((lat * Math.PI) / 180)) / (512 * 2 ** zoom);
+const MIN_HEAT_PX = 3;        // below this the kernel is sub-pixel: drawn at the floor and flagged in the legend
+const POINTS_FROM_ZOOM = 14;  // street scale: individual incidents replace the smoothed surface (crime-analysis practice)
+const OFFENCE_COLOR: Record<string, [number, number, number]> = { "Auto Theft": [251, 146, 60], "Break and Enter": [167, 139, 250] };
 const fmtT = (ms: number) => new Date(ms).toLocaleString("en-CA", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 interface Track {
@@ -33,7 +39,10 @@ function centroid(ring: Position[]): Position {
 export default function App() {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [tab, setTab] = useState<Tab>("layers");
-  const [show, setShow] = useState({ basemap: true, roads: true, sectors: false, gantries: true, heat: true, kde: false, tracks: true, live: true, alpr: true });
+  const [analyst, setAnalystState] = useState(getAnalyst());
+  const [cadEvents, setCadEvents] = useState<FC<{ type: "Point"; coordinates: Position }, CadProps> | null>(null);
+  const [places, setPlaces] = useState<FC | null>(null);
+  const [show, setShow] = useState({ osm: false, cad: true, labels: true, roads: true, sectors: false, gantries: true, heat: true, kde: false, tracks: true, live: true, alpr: true });
   const [roads, setRoads] = useState<FC | null>(null);
   const [towers, setTowers] = useState<FC | null>(null);
   const [gantries, setGantries] = useState<FC | null>(null);
@@ -41,6 +50,8 @@ export default function App() {
   const [plates, setPlates] = useState<string[]>([]);
   const [offence, setOffence] = useState("Auto Theft");
   const [hours, setHours] = useState<number[]>([]);
+  const [bandwidth, setBandwidth] = useState(750);
+  const [view, setView] = useState({ zoom: 6.6, lat: 43.1 });
   const [aor, setAor] = useState<Aoristic | null>(null);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [trailMin, setTrailMin] = useState(90);
@@ -62,18 +73,50 @@ export default function App() {
     setTimeout(() => setToast((x) => (x === m ? null : x)), 6000);
   }, []);
 
+  // Public open-data layers: loaded once.
   useEffect(() => {
-    api.meta().then((m) => { setMeta(m); setBounds(m.bbox); setT(Date.parse(m.event_window_utc[0]) + 4 * 86400e3 + 26 * 3600e3); }).catch(onError);
     api.layer("roads").then(setRoads).catch(onError);
+    api.layer("places").then(setPlaces).catch(onError);
     api.layer("towers", 50000, 700).then(setTowers).catch(onError);   // 700 m orientation wedges
     api.layer("gantries").then(setGantries).catch(onError);
-    api.layer("occurrences").then(setOcc).catch(onError);
-    api.plates().then((r) => setPlates([...new Set(r.results.map((x) => x.plate_number))].sort())).catch(onError);
+    api.layer("occurrences", 50000).then(setOcc).catch(onError);   // all 12.5k real TPS occurrences
   }, [onError]);
 
+  // Sensitive layers: reloaded whenever the analyst identity (and therefore warrant scope) changes.
   useEffect(() => {
-    api.aoristic(offence || null, hours.length ? hours : null).then(setAor).catch(onError);
-  }, [offence, hours, onError]);
+    setTracks([]);
+    setLive([]);
+    setAlprHits(null);
+    api.meta().then((m) => {
+      setMeta(m);
+      setBounds((b) => b ?? m.bbox);
+      setT((x) => x || Date.parse(m.event_window_utc[0]) + 4 * 86400e3 + 26 * 3600e3);
+    }).catch(onError);
+    api.plates().then((r) => setPlates([...new Set(r.results.map((x) => x.plate_number))].sort())).catch(onError);
+    api.cad().then(setCadEvents).catch(onError);
+  }, [analyst, onError]);
+
+  useEffect(() => {
+    api.aoristic(offence || null, hours.length ? hours : null, bandwidth).then(setAor).catch(onError);
+  }, [offence, hours, bandwidth, onError]);
+
+  // Ground-constant kernel: the heat radius always spans `bandwidth` metres on the ground, so the surface
+  // means the same thing at every zoom (and matches the QGIS briefing map and the PostGIS KDE).
+  const mpp = metresPerPixel(view.zoom, view.lat);
+  const heatPx = bandwidth / mpp;
+  const heatFloored = heatPx < MIN_HEAT_PX;
+  // Fixed colour scale in real units ("incidents within the bandwidth"), identical at every zoom.
+  // deck.gl's kernel (weights-fs.glsl) adds a Gaussian with peak 3.385 and sigma = radius/6 per incident, so for
+  // incidents spread over the bandwidth disk each contributes ~INCIDENT_WEIGHT to the raw texel value — and with a
+  // ground-constant radius that raw value no longer depends on zoom. In SUM mode deck.gl multiplies colorDomain by
+  // metres-per-texel (= 2 x metres-per-pixel, heatmap-layer.js _updateWeightmap), so we divide that back out.
+  const INCIDENT_WEIGHT = 0.188;
+  const peak = aor?.kde.cells[0]?.contributing ?? 50;                       // densest neighbourhood (server KDE)
+  // Colour only real concentrations: transparent below 15 % of the densest neighbourhood, full red at the peak.
+  const heatDomain: [number, number] = [Math.max(2, peak * 0.15), Math.max(8, peak)];   // incidents within bandwidth
+  const deckDomain: [number, number] = [heatDomain[0], heatDomain[1]].map((n) => (n * INCIDENT_WEIGHT) / (2 * mpp)) as [number, number];
+  const heatOpacity = view.zoom < POINTS_FROM_ZOOM - 1 ? 0.65 : Math.max(0, 0.65 * (POINTS_FROM_ZOOM + 0.5 - view.zoom) / 1.5);
+  const showPoints = view.zoom >= POINTS_FROM_ZOOM - 1;
 
   // ---------------------------------------------------------------- tracks --
   const addTrack = useCallback(async (ident: string, label: string) => {
@@ -132,10 +175,22 @@ export default function App() {
     const L: Layer[] = [];
     if (show.heat && occ) {
       const pts = occ.features.filter((f) => !offence || f.properties.offence_type === offence);
-      L.push(new HeatmapLayer({
-        id: "heat", data: pts, getPosition: (f: (typeof pts)[number]) => f.geometry.coordinates as Position,
-        radiusPixels: 35, intensity: 1, threshold: 0.04, opacity: 0.6,
-      }));
+      if (heatOpacity > 0.01) {
+        L.push(new HeatmapLayer({
+          id: "heat", data: pts, getPosition: (f: (typeof pts)[number]) => f.geometry.coordinates as Position,
+          radiusPixels: Math.max(MIN_HEAT_PX, heatPx), colorDomain: deckDomain, aggregation: "SUM",
+          intensity: 1, threshold: 0.02, opacity: heatOpacity,
+          updateTriggers: { getPosition: offence },
+        }));
+      }
+      if (showPoints) {
+        L.push(new ScatterplotLayer({
+          id: "incidents", data: pts, getPosition: (f: (typeof pts)[number]) => f.geometry.coordinates as Position,
+          radiusUnits: "pixels", getRadius: 4, stroked: true, getLineColor: [2, 6, 23], lineWidthMinPixels: 1, pickable: true,
+          getFillColor: (f: (typeof pts)[number]) => [...(OFFENCE_COLOR[String(f.properties.offence_type)] ?? [148, 163, 184]), 230] as [number, number, number, number],
+          opacity: Math.min(1, (view.zoom - (POINTS_FROM_ZOOM - 1)) / 1),
+        }));
+      }
     }
     if (show.kde && aor) {
       const mx = Math.max(...aor.kde.cells.map((c) => c.density_per_km2), 1e-9);
@@ -180,6 +235,15 @@ export default function App() {
         if (head) L.push(new ScatterplotLayer({ id: `head-${tr.ident}`, data: [head], getPosition: (d) => d.centroid, getRadius: 7, radiusUnits: "pixels", getFillColor: tr.color, stroked: true, getLineColor: [255, 255, 255], lineWidthMinPixels: 2 }));
       });
     }
+    if (show.cad && cadEvents) {
+      const near = cadEvents.features.filter((f) => Math.abs(Date.parse(f.properties.received_utc) - t) < 3 * 3600e3);
+      L.push(new ScatterplotLayer({
+        id: "cad", data: near, getPosition: (f) => f.geometry.coordinates, radiusUnits: "pixels",
+        getRadius: (f) => (f.properties.priority <= 2 ? 7 : 5),
+        getFillColor: (f) => [...(PRIO_COLOR[f.properties.priority] ?? [148, 163, 184]), 210] as [number, number, number, number],
+        stroked: true, getLineColor: [15, 23, 42], lineWidthMinPixels: 1, pickable: true,
+      }));
+    }
     if (show.gantries && gantries) {
       L.push(new ScatterplotLayer({
         id: "gantries", data: gantries.features, getPosition: (f: FC["features"][number]) => f.geometry.coordinates as Position,
@@ -198,12 +262,22 @@ export default function App() {
       const win = live.filter((e) => Date.parse(e.ts) >= t - 20 * 60e3);
       L.push(new ScatterplotLayer({
         id: "live", data: win, getPosition: (e) => [e.lon, e.lat], radiusUnits: "pixels",
-        getRadius: (e) => (e.type === "ALPR" ? 9 : 4), getFillColor: (e) => (e.type === "ALPR" ? [250, 204, 21, 230] : [56, 189, 248, Math.max(40, 220 - Math.round((t - Date.parse(e.ts)) / 6000))]),
+        getRadius: (e) => (e.type === "CDR" ? 4 : 9),
+        getFillColor: (e) => (e.type === "ALPR" ? [250, 204, 21, 230] : e.type === "CAD" ? [244, 63, 94, 230]
+          : [56, 189, 248, Math.max(40, 220 - Math.round((t - Date.parse(e.ts)) / 6000))]),
         pickable: true, updateTriggers: { getFillColor: t },
       }));
     }
+    if (show.labels && places) {
+      L.push(new TextLayer({
+        id: "labels", data: places.features, getPosition: (f: FC["features"][number]) => f.geometry.coordinates as Position,
+        getText: (f: FC["features"][number]) => String(f.properties.place_name), getSize: 13, getColor: [226, 232, 240, 230],
+        outlineWidth: 3, outlineColor: [2, 6, 23, 255], fontSettings: { sdf: true }, getTextAnchor: "start", getPixelOffset: [8, 0],
+      }));
+    }
     return L;
-  }, [show, occ, offence, aor, roads, towers, tracks, t, trailMin, allRings, gantries, alprHits, live]);
+  }, [show, occ, offence, aor, roads, towers, tracks, t, trailMin, allRings, gantries, alprHits, live, cadEvents, places,
+      heatPx, deckDomain[0], deckDomain[1], heatOpacity, showPoints, view.zoom]);
 
   const tooltip = useCallback((info: PickingInfo): string | null => {
     const o = info.object as Record<string, unknown> | undefined;
@@ -214,9 +288,12 @@ export default function App() {
     if (id === "gantries") return `<b>${p.gantry_id}</b><br/>${p.highway_exit} (${p.direction})`;
     if (id === "roads") return `${p.road_name}`;
     if (id.startsWith("rings-")) return `<b>${p.msisdn}</b><br/>${fmtT(Date.parse(String(p.ping_utc)))}<br/>${p.tower_id} · TA ${Math.round(Number(p.ta_inner_m))}–${Math.round(Number(p.ta_outer_m))} m · ${p.place_code}`;
+    if (id === "incidents") return `<b>${p.offence_type}</b> · ${p.premises_type ?? ""}<br/>${p.occ_id}<br/>${p.neighbourhood ?? ""}<br/>window ${Number(p.window_hours ?? 0).toFixed(1)} h`;
     if (id === "kde") return `${Number(o.density_per_km2).toFixed(1)} /km² · ${o.contributing} occurrences`;
     if (id === "alpr-hits") return `<b>${o.plate_number}</b> ${o.confidence_pct}%<br/>${o.highway_exit} ${o.direction}<br/>${fmtT(Date.parse(String(o.read_utc)))}`;
-    if (id === "live") return o.type === "ALPR" ? `ALPR <b>${o.plate_number}</b> @ ${o.gantry_id}` : `CDR ${o.msisdn} @ ${o.tower_id}`;
+    if (id === "live") return o.type === "ALPR" ? `ALPR <b>${o.plate_number}</b> @ ${o.gantry_id}`
+      : o.type === "CAD" ? `911 CAD <b>${o.event_type}</b>${o.plate_number ? ` · plate ${o.plate_number}` : ""}` : `CDR ${o.msisdn} @ ${o.tower_id}`;
+    if (id === "cad") return `<b>${p.event_type}</b> (P${p.priority})<br/>${p.cad_id} · ${p.municipality}<br/>${fmtT(Date.parse(String(p.received_utc)))} · ${p.disposition}${p.reported_plate ? `<br/>caller plate: ${p.reported_plate}` : ""}`;
     return null;
   }, []);
 
@@ -232,20 +309,25 @@ export default function App() {
     <div className="h-full flex flex-col">
       <header className="flex items-center gap-3 px-4 h-11 border-b border-slate-800 bg-slate-900/80 shrink-0">
         <div className="font-bold tracking-wide text-orange-300">CorridorWatch</div>
-        <div className="text-[11px] text-slate-500 hidden lg:block">Hwy 401 / 6 / 403 corridor · RTOC replay · synthetic movement data</div>
-        {meta && (
-          <div className="ml-auto text-[10px] text-slate-500 font-mono">
-            {meta.counts["investigative_events.cdr_pings"].toLocaleString()} pings · {meta.counts["investigative_events.alpr_reads"].toLocaleString()} ALPR ·
-            towers: {Object.entries(meta.tower_sources).map(([k, v]) => `${k} ${v}`).join(", ")}
-          </div>
-        )}
+        <div className="text-[11px] text-slate-500 hidden xl:block">Hwy 401 / 6 / 403 · real ISED / ORN / TPS data · synthetic movement, CDR, ALPR, CAD</div>
+        <div className="ml-auto flex items-center gap-3">
+          {meta && (
+            <span className="text-[10px] text-slate-500 font-mono hidden lg:inline" title="counts visible under your authorizations">
+              in scope: {meta.counts["investigative_events.cdr_pings"].toLocaleString()} pings · {meta.counts["investigative_events.alpr_reads"].toLocaleString()} plate reads · {meta.counts["investigative_events.cad_events"].toLocaleString()} CAD
+            </span>
+          )}
+          <select className="input text-xs" value={analyst} title="DEV-ONLY identity selector"
+            onChange={(e) => { if (playing) stop(); setAnalyst(e.target.value); setAnalystState(e.target.value); }}>
+            {ANALYSTS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
+          </select>
+        </div>
       </header>
       <div className="flex-1 min-h-0 flex">
         <aside className="w-[340px] shrink-0 border-r border-slate-800 flex flex-col bg-slate-900/40">
           <nav className="flex border-b border-slate-800 shrink-0">
-            {(["layers", "cotravel", "alpr", "aoristic"] as Tab[]).map((k) => (
+            {(["layers", "cotravel", "alpr", "cad", "aoristic"] as Tab[]).map((k) => (
               <button key={k} className={tab === k ? "tab-active" : "tab"} onClick={() => setTab(k)}>
-                {{ layers: "Layers", cotravel: "Co-travel", alpr: "ALPR", aoristic: "Hotspots" }[k]}
+                {{ layers: "Layers", cotravel: "Co-travel", alpr: "ALPR", cad: "911 CAD", aoristic: "Hotspots" }[k]}
               </button>
             ))}
           </nav>
@@ -254,11 +336,13 @@ export default function App() {
               <div className="p-3 space-y-3">
                 <div>
                   <div className="label mb-1">Map layers</div>
-                  {toggle("basemap", "Basemap (OpenStreetMap raster)", "external tile server — set VITE_BASEMAP_TILES to self-host")}
-                  {toggle("roads", "Highways 401 / 6 / 403")}
+                  {toggle("osm", "OpenStreetMap underlay (external)", "external tile server; the ORN vector road basemap is self-hosted")}
+                  {toggle("labels", "Municipality labels")}
+                  {toggle("roads", "Corridor highways 401 / 6 / 403 (routed)")}
+                  {toggle("cad", "911 CAD calls (±3 h of scrubber)")}
                   {toggle("sectors", "Cell sectors (700 m orientation wedges)", "hover a wedge for its true coverage radius")}
                   {toggle("gantries", "ALPR gantries")}
-                  {toggle("heat", "Occurrence heatmap")}
+                  {toggle("heat", "Occurrence KDE heatmap → incidents at street zoom")}
                   {toggle("kde", "KDE hotspot cells (aoristic-weighted)")}
                   {toggle("tracks", "Device tracks (TA rings + path)")}
                   {toggle("alpr", "ALPR hits for queried plate")}
@@ -293,7 +377,10 @@ export default function App() {
                     ))}
                   </div>
                   <div>Sector colour = carrier (Vidéotron operates Freedom Mobile's network). Rings = LTE Timing Advance annulus (78 m steps, ±1 step).</div>
-                  <div>Sources: {meta ? Object.entries(meta.tower_sources).map(([k, v]) => `${v.toLocaleString()} ${k} sectors`).join(", ") : "…"}. Movement, CDR and ALPR are synthetic.</div>
+                  <div>Sources: {meta ? Object.entries(meta.tower_sources).map(([k, v]) => `${v.toLocaleString()} ${k} sectors`).join(", ") : "…"}, {meta ? meta.counts["gis_infrastructure.road_segments"].toLocaleString() : "…"} ORN road segments. Movement, CDR, ALPR and CAD are synthetic.</div>
+                  <div className="flex gap-3">{[1, 2, 3, 4].map((p) => (
+                    <span key={p} className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full" style={{ background: `rgb(${PRIO_COLOR[p].join(",")})` }} />CAD P{p}</span>
+                  ))}</div>
                 </div>
               </div>
             )}
@@ -318,15 +405,37 @@ export default function App() {
                 onPickDevice={(d) => addTrack(d.imei, d.msisdns.join("/"))}
               />
             )}
+            {tab === "cad" && (
+              <CadPanel events={cadEvents ? cadEvents.features.map((f) => f.properties) : null} t={t} onError={onError}
+                onFly={(lon, lat) => setFlyTo({ lon, lat, zoom: 14, key: Date.now() })} />
+            )}
             {tab === "aoristic" && (
               <AoristicPanel data={aor} offence={offence} setOffence={(o) => { setOffence(o); setShow((s) => ({ ...s, heat: true, kde: true })); }} hours={hours}
+                bandwidth={bandwidth} setBandwidth={setBandwidth}
                 setHours={(h) => { setHours(h); setShow((s) => ({ ...s, kde: true })); }} />
             )}
           </div>
         </aside>
         <main className="flex-1 min-w-0 flex flex-col">
           <div className="relative flex-1 min-h-0">
-            <MapView layers={layers} basemap={show.basemap} bounds={bounds} flyTo={flyTo} getTooltip={tooltip} />
+            <MapView layers={layers} osm={show.osm} bounds={bounds} flyTo={flyTo} getTooltip={tooltip} onView={setView} />
+            {show.heat && (
+              <div className="absolute bottom-8 left-2 panel px-2 py-1.5 text-[10px] text-slate-300 space-y-1 max-w-[260px]">
+                <div className="font-semibold">
+                  {showPoints && heatOpacity < 0.05 ? "Incidents (street scale)" : `KDE · ${bandwidth} m bandwidth · ${offence || "all offences"}`}
+                </div>
+                {!(showPoints && heatOpacity < 0.05) && (
+                  <>
+                    <div className="h-2 rounded" style={{ background: "linear-gradient(90deg, rgba(255,255,178,.2), #fecc5c, #fd8d3c, #f03b20, #bd0026)" }} />
+                    <div className="flex justify-between text-slate-500">
+                      <span>{heatDomain[0].toFixed(1)}</span><span>incidents within {bandwidth} m (fixed scale)</span><span>{heatDomain[1].toFixed(0)}+</span>
+                    </div>
+                  </>
+                )}
+                {heatFloored && <div className="text-amber-300">Bandwidth is below screen resolution at this zoom ({Math.round(mpp * MIN_HEAT_PX)} m min).</div>}
+                {showPoints && <div className="text-slate-400">Zoom ≥ {POINTS_FROM_ZOOM}: individual incidents replace the smoothed surface.</div>}
+              </div>
+            )}
             <div className="absolute top-2 left-2 flex gap-1.5">
               {Object.entries({ Corridor: null, Toronto: [-79.45, 43.7, 10.3], London: [-81.22, 42.95, 10.5], Windsor: [-82.95, 42.27, 10.5] }).map(([name, v]) => (
                 <button key={name} className="btn bg-slate-900/90" onClick={() => (v ? setFlyTo({ lon: v[0], lat: v[1], zoom: v[2], key: Date.now() }) : meta && setBounds([...meta.bbox]))}>

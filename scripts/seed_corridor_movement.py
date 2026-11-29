@@ -39,7 +39,7 @@ from shapely.geometry import LineString, Point
 from shapely.ops import substring, transform
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from corridor_common import DIRS, DSN, PLACES, TA_STEP_M, TO_UTM, make_imei, sid  # noqa: E402
+from corridor_common import DIRS, DSN, PLACES, TA_STEP_M, TO_UTM, TO_WGS, make_imei, sid  # noqa: E402
 
 TZ = ZoneInfo("America/Toronto")
 START = datetime(2026, 10, 5, tzinfo=TZ)
@@ -196,6 +196,7 @@ class Sim:
         self.events: list[tuple] = []        # (ts, device, x, y, vehicle_id|None)
         self.alpr: list[dict] = []
         self.trips: list[dict] = []
+        self.stays: list[dict] = []          # where/when each vehicle stopped (drives scenario CAD calls)
 
     def msisdn(self, city: str) -> str:
         for ac in [AREA[city], "647", "437", "905", "289", "519", "226", "548"]:
@@ -254,6 +255,10 @@ class Sim:
         _, lon, lat = PLACES[place]
         cx, cy = TO_UTM.transform(lon, lat)
         x, y = cx + self.rng.uniform(-2500, 2500), cy + self.rng.uniform(-2500, 2500)
+        slon, slat = TO_WGS.transform(x, y)
+        self.stays.append({"vehicle_id": v.vehicle_id, "role": v.role, "place": place, "lon": round(slon, 6), "lat": round(slat, 6),
+                           "start_utc": t0.astimezone(timezone.utc).isoformat(), "end_utc": t1.astimezone(timezone.utc).isoformat(),
+                           "devices": [d.device_id for d in (devices or v.devices)]})
         for dev in devices or v.devices:
             t = t0 + timedelta(minutes=self.rng.expovariate(1 / 50))
             while t < t1:
@@ -372,7 +377,6 @@ class Sim:
         idx, dist = self.towers.serve(px, py, self.nrng)
         noise = self.nrng.normal(0, 35, len(ev))
         out, truth, dropped = [], [], 0
-        from corridor_common import TO_WGS
         lon, lat = TO_WGS.transform(px, py)
         for i, (ts, dev, _, _, veh) in enumerate(ev):
             if idx[i] < 0:
@@ -437,7 +441,7 @@ def main() -> int:
         "cotraveler_groups": [[m for d in v.devices for _, m in d.sims] for v in sim.suspects],
         "convoy": {"vehicles": ["SV03", "SV04"], "days": sim.answer_convoy_days},
         "innocent_couples": [vinfo(v) for v in sim.background if len(v.devices) == 2],
-        "trips": sim.trips, "pings_dropped_no_coverage": dropped, "dataset_sha256": manifest["dataset_sha256"],
+        "trips": sim.trips, "stays": sim.stays, "pings_dropped_no_coverage": dropped, "dataset_sha256": manifest["dataset_sha256"],
     }
     (gt / "corridor_answer_key.json").write_text(json.dumps(key, indent=2), encoding="utf-8")
     print(f"pings={len(pings)} (dropped {dropped} without coverage)  alpr_reads={len(sim.alpr)}  trips={len(sim.trips)}")
