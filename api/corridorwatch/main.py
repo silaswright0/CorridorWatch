@@ -16,12 +16,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from . import __version__
+from .analytics import router as analytics_router
 from .db import (CORS, LIVE_STREAM, Analyst, audit, current_analyst, engine, redis_client, resolve_analyst, scoped)
 from .services import replay, spatial
 
 app = FastAPI(title="CorridorWatch API", version=__version__,
               description="Geospatial crime analysis & cell-tower trajectory along Hwy 401 / 6 / 403 (Charter s. 8 scoped).")
 app.add_middleware(CORSMiddleware, allow_origins=list(CORS), allow_methods=["*"], allow_headers=["*"])
+app.include_router(analytics_router)
 
 EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 FAR = datetime(2100, 1, 1, tzinfo=timezone.utc)

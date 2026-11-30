@@ -13,6 +13,65 @@ all movement, CDR, ALPR and 911 CAD data is synthetic.**
 | 2b | QGIS tactical briefing map PDF (`docs/briefing_maps/`), DEM terrain check | ✅ headless QGIS 3.40 in Docker |
 | 4 | Gap closure: 911 CAD, Charter s. 8 scoping + audit, all ORN roads as self-hosted vector tiles | ✅ 43 tests pass |
 | 3 | React + MapLibre GL + Deck.gl viewer with timeline scrubber | ✅ built, driven in browser |
+| 5 | Crime-analyst toolkit: Gi*, Knox, forecasts + EWMA, census regression, series/MO, CAD deployment, weekly bulletin PDF, Excel export, ORN geocoder, traffic collisions ([METHODOLOGY.md](METHODOLOGY.md)) | ✅ 75 tests pass, driven in browser |
+
+## Crime-analyst toolkit (Phase 5)
+
+Statistics, series detection, deployment analysis, reporting, geocoding and traffic, built on the real TPS
+occurrences (and the synthetic CAD). Method, parameters, assumptions, validation and limits for every analytic are in
+**[METHODOLOGY.md](METHODOLOGY.md)**. The viewer has new tabs (**Statistics, Series, Deploy, Traffic, Geocode**) and
+**Bulletin PDF / Excel** buttons in the header.
+
+| Endpoint | What it does | Identity |
+|---|---|---|
+| `GET /stats/hotspots` | Getis-Ord Gi* on a UTM grid (500 m cells, 750 m band) clipped to the city, z / p / Benjamini-Hochberg q, hot/cold classes, merged hot-spot areas, GeoJSON cells | public |
+| `GET /stats/knox` | Knox near-repeat test: distance × time bands, observed vs Monte Carlo expected (999 permutations), Knox ratio, p | public |
+| `GET /stats/forecast` | Weekly forecasts per TPS division (ARIMA(1,1,1) on √counts + annual Fourier terms, last 3 years of 2019–2026 history), 80/95 % intervals, out-of-sample exceedance + EWMA alerts, 26-week back-test against baselines | public |
+| `GET /stats/regression` | Neighbourhood counts vs Census 2021 profiles: Pearson/Spearman, OLS (HC3, VIF, Breusch-Pagan, Jarque-Bera, Cook's D), negative binomial with population offset, Moran's I of residuals | public |
+| `GET /stats/profiles` | Victim / target profiles: premises, offence detail, premises × time of day, day × hour, divisions, neighbourhoods | public |
+| `GET /series` | Crime series / MO detection: ST-DBSCAN over location, date and clock hour with MO keys (offence detail, premises), Binomial test against the local background, FDR, emerging flag, members for the map | public |
+| `GET /cad/analytics` | CAD calls by hour × day, "power few" micro-places (street segments or grid cells, Lorenz / Gini), grid hot spots, deployment windows per municipality | analyst, audited |
+| `GET /bulletin/weekly.pdf` | Automated weekly crime bulletin (4–5 pages) | analyst, audited |
+| `GET /export/analytics.xlsx` | Excel workbook of every analytic table | analyst, audited |
+| `GET /geocode`, `/geocode/reverse` | ORN address-range interpolation geocoder with confidence, and reverse geocoding | public |
+| `GET /traffic/summary`, `/traffic/hotspots` | TPS collisions: Gi* hot spots by type, hour × day, KSI breakdown | public |
+
+Key findings (TPS, Oct 2025 – Sep 2026):
+* **Gi\***: break-and-enter hot cells hold 28.4 % of incidents on 4.9 % of the city (118 cells significant after FDR,
+  184 before); downtown forms one 120-cell area with 1,562 incidents. Auto theft: 10.7 % of incidents on 2.8 % of the
+  city, in the north-west (Rexdale, West Humber-Clairville) and north (Newtonbrook).
+* **Near repeat**: B&E risk within 200 m is ×1.90 in the following week (p = 0.001), decaying to ×1.09 by week 4.
+  Auto theft is ×1.40 and stays elevated (×1.21 at 3–4 weeks).
+* **Series**: 47 likely series in 58 clusters. The strongest is 15 commercial B&Es in one Milliken plaza on 1 May 2026;
+  the largest, 38 outdoor vehicle thefts in Newtonbrook, Jan–Mar 2026. 4 were still active in the last 3 weeks.
+* **Forecasts**: on a 26-week back-test the model beats the baselines for B&E (MAE 7.7 vs 8.0 for a 4-week mean), but
+  **not for auto theft** (13.3 vs 12.4), whose recent level is the best predictor. Alerts in the last 8 weeks: auto
+  theft D33; B&E D12 (EWMA), D13, D42, D43.
+* **Census regression**: auto-theft rates are explained well (R² 0.59): highest in low-density, younger, lower-income
+  areas, with no spatial clustering left in the residuals (Moran's I 0.015, p = 0.30). B&E is not (R² 0.27): its
+  residuals still cluster (I = 0.16, p = 0.002) around downtown commercial areas the census does not capture.
+* **Geocoder**: all 237,330 ORN address ranges joined. 10 civic landmarks geocode to the right street at confidence
+  ≥ 0.9, median 150 m from the building centroid. Reverse geocoding returns the same address on a round trip.
+* **Traffic**: 136,129 collisions (Oct 2024 – Sep 2026). Cyclist collisions are the most concentrated (46.5 % in hot
+  cells on 5.1 % of the city, all downtown); peak 15:00–18:00 on weekdays. KSI 2006–2023: pedestrians are the largest
+  group (538 killed, 2,541 seriously injured).
+* **CAD (synthetic)**: best deployment window is Wed 19–23 h (lift 1.65); municipal windows reach ×2–3. Concentration is
+  weak because the generator spreads background calls evenly over road segments (see METHODOLOGY §10).
+* **Calibration re-measured** (`docs/calibration.json`): co-traveler defaults have precision 1.00, recall 1.00; CAD
+  correlation has recall 0.80, precision 0.75.
+
+Load the extra open data after `ingest_open_data.py` (sources and sizes are in Data inputs):
+
+```powershell
+.venv\Scripts\python -I scripts\fetch_open_data.py --only census --only tps_history --only orn_addr --only traffic
+$D = "data\open_data"
+.venv\Scripts\python -I scripts\load_analyst_data.py --tps-csv $D\tps\tps_autotheft_bne_2025-10-01_2026-10-01.csv $D\tps\tps_autotheft_bne_2019-01-01_2025-10-01.csv `
+    --neighbourhoods $D\census\neighbourhoods-4326.geojson --census $D\census\nbhd_2021_census_profile_full_158model.xlsx `
+    --orn-addresses $D\orn\orn_address_ranges_corridor.csv --collisions $D\traffic\tps_collisions_2024-10-01_2026-10-01.csv --ksi $D\traffic\tps_ksi_2006_2023.csv
+.venv\Scripts\python scripts\measure_calibration.py        # re-measures co-travel + CAD precision/recall -> docs/calibration.json
+```
+
+Schema: `postgis/migrations/003_analyst_statistics.sql` (idempotent; mounted in `docker-compose.yml`).
 
 ## Gap closure (after Phase 3)
 
@@ -135,6 +194,11 @@ pings across more sectors, so chance overlaps drop. The 3 innocent couples are c
 | Roads | Ontario GeoHub **ORN Composite – Segment** (ArcGIS query, `ROUTE_NUMBER` 401/403/6) | 1,593 carriageway segments routed into continuous centre-lines: 401 = 385.8 km (2.8 km bridged at the Hwy 6 concurrency), 403 = 120.9 km (37.3 km bridged where it is co-signed QEW / unrouted), Hwy 6 = 11.9 km Hanlon Expressway |
 | Occurrences | Toronto Police **Major Crime Indicators** open data (ArcGIS query), Auto Theft + Break and Enter, Oct 2025 – Sep 2026 | 12,543 geocoded occurrences (1,113 without coordinates dropped); aoristic window = occurrence hour → report hour, capped at 72 h |
 | All roads | ORN Composite – Segment, every class, tiled ArcGIS queries (180 MB) | 312,524 segments → `road_segments` + vector tiles |
+| Census | City of Toronto Census 2021 neighbourhood profiles (158 model, XLSX) + neighbourhood boundaries (GeoJSON) | 158 neighbourhoods, 411,116 values |
+| MCI history | TPS Major Crime Indicators, Auto Theft + B&E, Jan 2019 – Sep 2025 | 102,093 records → `occurrence_history` (107,834 with the current year) |
+| Address ranges | ORN Composite – Segment house-number ranges + street-name parts (attributes only, joined on OBJECTID) | 237,330 segments |
+| Collisions | TPS Traffic Collisions open data, Oct 2024 – Sep 2026 | 136,129 collisions (115,083 located) |
+| KSI | TPS Killed or Seriously Injured (TOTAL_KSI), 2006–2023 | 18,957 persons (7,421 killed or seriously injured) |
 | Elevation | NRCan MRDEM 30 m DTM (cloud-optimized GeoTIFF, windowed read) | 90 m corridor DEM + hillshade, tower ground elevations |
 | ALPR gantries | none public | 36 synthetic gantries (18 interchanges × 2 directions), projected onto the real highways |
 
