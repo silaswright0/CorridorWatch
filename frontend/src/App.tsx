@@ -2,11 +2,15 @@ import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 import type { Layer, PickingInfo } from "@deck.gl/core";
 import { PathLayer, PolygonLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ANALYSTS, AlprRead, Aoristic, api, CadProps, FC, getAnalyst, Meta, Position, replaySocket, ReplayEvent, setAnalyst, TrackProps } from "./api";
+import { ANALYSTS, AlprRead, Aoristic, api, CadAnalytics, CadProps, FC, getAnalyst, GiResult, Meta, Position, replaySocket, ReplayEvent, Series, setAnalyst, TrackProps, TrafficHotspots } from "./api";
 import MapView from "./components/MapView";
 import { AlprPanel, AoristicPanel, CadPanel, CoTravelerPanel } from "./components/Panels";
+import { DeployPanel, GeocodePanel, GI_COLORS, ReportButtons, SeriesPanel, StatsPanel, TrafficPanel } from "./components/AnalystPanels";
 
-type Tab = "layers" | "cotravel" | "alpr" | "cad" | "aoristic";
+type Tab = "layers" | "cotravel" | "alpr" | "cad" | "aoristic" | "stats" | "series" | "deploy" | "traffic" | "geocode";
+const TAB_LABEL: Record<Tab, string> = { layers: "Layers", cotravel: "Co-travel", alpr: "ALPR", cad: "911 CAD", aoristic: "Hotspots",
+  stats: "Statistics", series: "Series", deploy: "Deploy", traffic: "Traffic", geocode: "Geocode" };
+const SERIES_COLORS: [number, number, number][] = [[244, 63, 94], [34, 211, 238], [163, 230, 53], [250, 204, 21], [192, 132, 252], [251, 146, 60], [45, 212, 191], [244, 114, 182]];
 const PRIO_COLOR: Record<number, [number, number, number]> = { 1: [244, 63, 94], 2: [251, 146, 60], 3: [250, 204, 21], 4: [148, 163, 184], 5: [100, 116, 139] };
 type RGB = [number, number, number];
 const TRACK_COLORS: RGB[] = [[244, 63, 94], [34, 211, 238], [163, 230, 53], [245, 158, 11], [192, 132, 252], [251, 113, 133]];
@@ -64,6 +68,15 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [bounds, setBounds] = useState<[number, number, number, number] | null>(null);
   const [flyTo, setFlyTo] = useState<{ lon: number; lat: number; zoom: number; key: number } | null>(null);
+  const [gi, setGi] = useState<GiResult | null>(null);
+  const [seriesList, setSeriesList] = useState<Series[] | null>(null);
+  const [selSeries, setSelSeries] = useState<string | null>(null);
+  const [cadPlaces, setCadPlaces] = useState<CadAnalytics["grid_hotspots"] | null>(null);
+  const [trafficHot, setTrafficHot] = useState<TrafficHotspots | null>(null);
+  const [markers, setMarkers] = useState<{ lon: number; lat: number; label: string }[]>([]);
+  const [reverseMode, setReverseMode] = useState(false);
+  const [lastClick, setLastClick] = useState<{ lon: number; lat: number; key: number } | null>(null);
+  const fly = useCallback((lon: number, lat: number, zoom = 14) => setFlyTo({ lon, lat, zoom, key: Date.now() }), []);
   const ws = useRef<WebSocket | null>(null);
   const buf = useRef<ReplayEvent[]>([]);
 
@@ -173,6 +186,56 @@ export default function App() {
   // ---------------------------------------------------------------- layers --
   const layers = useMemo(() => {
     const L: Layer[] = [];
+    if (gi) {
+      const sigCells = gi.features.filter((f) => f.properties.class !== "Not significant");
+      L.push(new PolygonLayer({
+        id: "gi", data: sigCells, getPolygon: (f: (typeof sigCells)[number]) => f.geometry.coordinates,
+        getFillColor: (f: (typeof sigCells)[number]) => [...(GI_COLORS[f.properties.class] ?? [148, 163, 184]), 150] as [number, number, number, number],
+        getLineColor: [15, 23, 42, 120], lineWidthMinPixels: 0.5, stroked: true, pickable: true,
+      }));
+    }
+    if (trafficHot) {
+      const sigCells = trafficHot.features.filter((f) => f.properties.class.startsWith("Hot"));
+      L.push(new PolygonLayer({
+        id: "traffic", data: sigCells, getPolygon: (f: (typeof sigCells)[number]) => f.geometry.coordinates,
+        getFillColor: (f: (typeof sigCells)[number]) => [...(GI_COLORS[f.properties.class] ?? [148, 163, 184]), 160] as [number, number, number, number],
+        getLineColor: [250, 204, 21, 200], lineWidthMinPixels: 1, stroked: true, pickable: true,
+      }));
+    }
+    if (cadPlaces) {
+      const mx = Math.max(1, ...cadPlaces.map((c) => c.calls));
+      const polys = cadPlaces.filter((c) => c.geometry.type === "Polygon");
+      const lines = cadPlaces.filter((c) => c.geometry.type !== "Polygon");
+      if (polys.length) L.push(new PolygonLayer({
+        id: "cad-places", data: polys, getPolygon: (c: CadAnalytics["grid_hotspots"][number]) => c.geometry.coordinates as Position[][],
+        getFillColor: (c: CadAnalytics["grid_hotspots"][number]) => [244, 63, 94, Math.round(50 + 170 * (c.calls / mx))],
+        getLineColor: [255, 255, 255, 160], lineWidthMinPixels: 1, stroked: true, pickable: true,
+      }));
+      if (lines.length) L.push(new PathLayer({
+        id: "cad-places-seg", data: lines.flatMap((c) => (c.geometry.coordinates as Position[][]).map((path) => ({ path, c }))),
+        getPath: (d: { path: Position[] }) => d.path, getColor: [244, 63, 94, 230], getWidth: 6, widthUnits: "pixels", pickable: true,
+      }));
+    }
+    if (seriesList?.length) {
+      const pts = seriesList.flatMap((s, k) => s.members.map((m) => ({ ...m, s, color: SERIES_COLORS[k % SERIES_COLORS.length] })));
+      L.push(new ScatterplotLayer({
+        id: "series-hull", data: seriesList, getPosition: (s: Series) => s.centroid, radiusUnits: "meters", getRadius: (s: Series) => s.radius_m + 60,
+        filled: true, getFillColor: (s: Series) => (s.series_id === selSeries ? [250, 204, 21, 40] : [148, 163, 184, 18]),
+        stroked: true, getLineColor: (s: Series) => (s.series_id === selSeries ? [250, 204, 21, 255] : s.emerging ? [244, 63, 94, 200] : [148, 163, 184, 140]),
+        lineWidthMinPixels: 1.5, pickable: true, updateTriggers: { getFillColor: selSeries, getLineColor: selSeries },
+      }));
+      L.push(new ScatterplotLayer({
+        id: "series-pts", data: pts, getPosition: (m: (typeof pts)[number]) => [m.lon, m.lat], radiusUnits: "pixels",
+        getRadius: (m: (typeof pts)[number]) => (m.s.series_id === selSeries ? 6 : 4), getFillColor: (m: (typeof pts)[number]) => m.color,
+        stroked: true, getLineColor: [2, 6, 23], lineWidthMinPixels: 1, pickable: true, updateTriggers: { getRadius: selSeries },
+      }));
+    }
+    if (markers.length) {
+      L.push(new ScatterplotLayer({ id: "geo", data: markers, getPosition: (m: (typeof markers)[number]) => [m.lon, m.lat], radiusUnits: "pixels", getRadius: 8,
+        getFillColor: [16, 185, 129], stroked: true, getLineColor: [255, 255, 255], lineWidthMinPixels: 2, pickable: true }));
+      L.push(new TextLayer({ id: "geo-label", data: markers, getPosition: (m: (typeof markers)[number]) => [m.lon, m.lat], getText: (m: (typeof markers)[number]) => m.label,
+        getSize: 12, getColor: [236, 253, 245], outlineWidth: 3, outlineColor: [2, 6, 23, 255], fontSettings: { sdf: true }, getTextAnchor: "start", getPixelOffset: [12, 0] }));
+    }
     if (show.heat && occ) {
       const pts = occ.features.filter((f) => !offence || f.properties.offence_type === offence);
       if (heatOpacity > 0.01) {
@@ -277,6 +340,7 @@ export default function App() {
     }
     return L;
   }, [show, occ, offence, aor, roads, towers, tracks, t, trailMin, allRings, gantries, alprHits, live, cadEvents, places,
+      gi, trafficHot, cadPlaces, seriesList, selSeries, markers,
       heatPx, deckDomain[0], deckDomain[1], heatOpacity, showPoints, view.zoom]);
 
   const tooltip = useCallback((info: PickingInfo): string | null => {
@@ -289,6 +353,11 @@ export default function App() {
     if (id === "roads") return `${p.road_name}`;
     if (id.startsWith("rings-")) return `<b>${p.msisdn}</b><br/>${fmtT(Date.parse(String(p.ping_utc)))}<br/>${p.tower_id} · TA ${Math.round(Number(p.ta_inner_m))}–${Math.round(Number(p.ta_outer_m))} m · ${p.place_code}`;
     if (id === "incidents") return `<b>${p.offence_type}</b> · ${p.premises_type ?? ""}<br/>${p.occ_id}<br/>${p.neighbourhood ?? ""}<br/>window ${Number(p.window_hours ?? 0).toFixed(1)} h`;
+    if (id === "gi" || id === "traffic") return `<b>${p.class}</b><br/>Gi* z ${Number(p.z).toFixed(2)} · FDR q ${Number(p.q).toExponential(1)}<br/>${p.count} ${id === "gi" ? "incidents" : "collisions"} in cell${id === "traffic" ? `<br/>${p.injury} injury · ${p.ped} pedestrian · ${p.bike} cyclist` : ""}`;
+    if (id === "cad-places" || id === "cad-places-seg") { const c = (o.c ?? o) as Record<string, unknown>; return `<b>${c.calls} CAD calls</b> (${c.urgent} urgent)<br/>${c.street_name ?? "grid cell"} · ${c.municipality}<br/>most common: ${c.top_type}`; }
+    if (id === "series-hull") return `<b>${o.series_id}</b> ${o.detail} · ${o.premises}<br/>${o.incidents} incidents ${o.first_date} → ${o.last_date}<br/>expected ${o.expected_in_window} · q ${Number(o.q).toExponential(1)}`;
+    if (id === "series-pts") { const s = o.s as Series; return `<b>${s.series_id}</b> ${o.occ_id}<br/>${o.date} ~${String(o.hour).padStart(2, "0")}:00 · ${s.premises}`; }
+    if (id === "geo") return `${o.label}`;
     if (id === "kde") return `${Number(o.density_per_km2).toFixed(1)} /km² · ${o.contributing} occurrences`;
     if (id === "alpr-hits") return `<b>${o.plate_number}</b> ${o.confidence_pct}%<br/>${o.highway_exit} ${o.direction}<br/>${fmtT(Date.parse(String(o.read_utc)))}`;
     if (id === "live") return o.type === "ALPR" ? `ALPR <b>${o.plate_number}</b> @ ${o.gantry_id}`
@@ -311,6 +380,7 @@ export default function App() {
         <div className="font-bold tracking-wide text-orange-300">CorridorWatch</div>
         <div className="text-[11px] text-slate-500 hidden xl:block">Hwy 401 / 6 / 403 · real ISED / ORN / TPS data · synthetic movement, CDR, ALPR, CAD</div>
         <div className="ml-auto flex items-center gap-3">
+          <ReportButtons onError={onError} />
           {meta && (
             <span className="text-[10px] text-slate-500 font-mono hidden lg:inline" title="counts visible under your authorizations">
               in scope: {meta.counts["investigative_events.cdr_pings"].toLocaleString()} pings · {meta.counts["investigative_events.alpr_reads"].toLocaleString()} plate reads · {meta.counts["investigative_events.cad_events"].toLocaleString()} CAD
@@ -324,11 +394,9 @@ export default function App() {
       </header>
       <div className="flex-1 min-h-0 flex">
         <aside className="w-[340px] shrink-0 border-r border-slate-800 flex flex-col bg-slate-900/40">
-          <nav className="flex border-b border-slate-800 shrink-0">
-            {(["layers", "cotravel", "alpr", "cad", "aoristic"] as Tab[]).map((k) => (
-              <button key={k} className={tab === k ? "tab-active" : "tab"} onClick={() => setTab(k)}>
-                {{ layers: "Layers", cotravel: "Co-travel", alpr: "ALPR", cad: "911 CAD", aoristic: "Hotspots" }[k]}
-              </button>
+          <nav className="flex flex-wrap border-b border-slate-800 shrink-0">
+            {(Object.keys(TAB_LABEL) as Tab[]).map((k) => (
+              <button key={k} className={`${tab === k ? "tab-active" : "tab"} px-2.5`} onClick={() => setTab(k)}>{TAB_LABEL[k]}</button>
             ))}
           </nav>
           <div className="flex-1 overflow-y-auto">
@@ -414,11 +482,21 @@ export default function App() {
                 bandwidth={bandwidth} setBandwidth={setBandwidth}
                 setHours={(h) => { setHours(h); setShow((s) => ({ ...s, kde: true })); }} />
             )}
+            {tab === "stats" && <StatsPanel onGi={setGi} onFly={fly} onError={onError} />}
+            {tab === "series" && (
+              <SeriesPanel onSeries={(s) => { setSeriesList(s); setSelSeries(null); }} selected={selSeries} onError={onError}
+                onSelect={(s) => { setSelSeries(s.series_id); fly(s.centroid[0], s.centroid[1], 14.5); }} />
+            )}
+            {tab === "deploy" && <DeployPanel onPlaces={setCadPlaces} onFly={fly} onError={onError} analyst={analyst} />}
+            {tab === "traffic" && <TrafficPanel onHotspots={setTrafficHot} onFly={fly} onError={onError} />}
+            {tab === "geocode" && <GeocodePanel onMarkers={setMarkers} onFly={fly} onError={onError} reverseMode={reverseMode}
+              setReverseMode={setReverseMode} lastClick={lastClick} />}
           </div>
         </aside>
         <main className="flex-1 min-w-0 flex flex-col">
           <div className="relative flex-1 min-h-0">
-            <MapView layers={layers} osm={show.osm} bounds={bounds} flyTo={flyTo} getTooltip={tooltip} onView={setView} />
+            <MapView layers={layers} osm={show.osm} bounds={bounds} flyTo={flyTo} getTooltip={tooltip} onView={setView}
+              onClick={(lon, lat) => { if (reverseMode && tab === "geocode") setLastClick({ lon, lat, key: Date.now() }); }} />
             {show.heat && (
               <div className="absolute bottom-8 left-2 panel px-2 py-1.5 text-[10px] text-slate-300 space-y-1 max-w-[260px]">
                 <div className="font-semibold">

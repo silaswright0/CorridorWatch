@@ -25,6 +25,7 @@ services:
     volumes:
       - ./postgis/init.sql:/docker-entrypoint-initdb.d/20_corridorwatch.sql:ro
       - ./postgis/migrations/002_roads_cad_governance.sql:/docker-entrypoint-initdb.d/30_migration_002.sql:ro
+      - ./postgis/migrations/003_analyst_statistics.sql:/docker-entrypoint-initdb.d/31_migration_003.sql:ro
       - cw_pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]

@@ -46,9 +46,10 @@ interface Props {
   flyTo: { lon: number; lat: number; zoom: number; key: number } | null;
   getTooltip: (info: PickingInfo) => string | null;
   onView?: (v: { zoom: number; lat: number }) => void;
+  onClick?: (lon: number, lat: number) => void;
 }
 
-export default function MapView({ layers, osm, bounds, flyTo, getTooltip, onView }: Props) {
+export default function MapView({ layers, osm, bounds, flyTo, getTooltip, onView, onClick }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const map = useRef<maplibregl.Map | null>(null);
   const overlay = useRef<MapboxOverlay | null>(null);
@@ -56,6 +57,8 @@ export default function MapView({ layers, osm, bounds, flyTo, getTooltip, onView
   tipRef.current = getTooltip;
   const viewRef = useRef(onView);
   viewRef.current = onView;
+  const clickRef = useRef(onClick);
+  clickRef.current = onClick;
 
   useEffect(() => {
     const m = new maplibregl.Map({ container: host.current!, style: STYLE, center: [-81.0, 43.1], zoom: 6.6, attributionControl: { compact: true } });
@@ -79,6 +82,7 @@ export default function MapView({ layers, osm, bounds, flyTo, getTooltip, onView
       raf = requestAnimationFrame(() => viewRef.current?.({ zoom: m.getZoom(), lat: m.getCenter().lat }));
     };
     m.on("move", report);
+    m.on("click", (e) => clickRef.current?.(e.lngLat.lng, e.lngLat.lat));
     m.once("load", report);
     // MapLibre only tracks window resizes; a container that starts at 0 px (hidden pane, late layout)
     // would otherwise keep the default 400x300 canvas. Track the container itself.
